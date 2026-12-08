@@ -111,7 +111,7 @@ $WantExcel = $ResolvedOutputFormat -in @('Excel', 'Both')
 # INITIALIZATION
 # =================================================================================
 
-$ScriptVersion = '0.2.0'
+$ScriptVersion = '0.2.1'
 $AssessmentSqlClientPath = Join-Path $PSScriptRoot 'AssessmentSqlClient.ps1'
 if (-not (Test-Path -LiteralPath $AssessmentSqlClientPath)) {
     throw "SQL client helper not found: $AssessmentSqlClientPath"
@@ -1290,6 +1290,70 @@ function Get-SecurityExcelCategoryMap {
     )
 }
 
+function Test-AssessmentIsWindows {
+    if (Get-Variable -Name IsWindows -Scope Global -ErrorAction SilentlyContinue) {
+        return [bool]$IsWindows
+    }
+    return ($env:OS -eq 'Windows_NT')
+}
+
+function Get-AssessmentExcelColor {
+    # Prefer System.Drawing when available; fall back to hex strings for ImportExcel on macOS/Linux.
+    param([Parameter(Mandatory)][string]$Hex)
+
+    try {
+        Add-Type -AssemblyName System.Drawing -ErrorAction Stop
+        return [System.Drawing.ColorTranslator]::FromHtml($Hex)
+    }
+    catch {
+        return $Hex
+    }
+}
+
+function Set-AssessmentExcelColumnWidths {
+    <#
+      AutoFitColumns in EPPlus/ImportExcel uses Windows GDI (Windows.Win32.PInvoke) and
+      throws TypeInitializationException on macOS/Linux. Prefer AutoFit on Windows only;
+      otherwise size columns from sampled cell text lengths.
+    #>
+    param(
+        [Parameter(Mandatory)]$Worksheet,
+        [double]$MinWidth = 10,
+        [double]$MaxWidth = 55,
+        [int]$MaxRowsToSample = 250
+    )
+
+    if ($null -eq $Worksheet -or $null -eq $Worksheet.Dimension) { return }
+
+    if (Test-AssessmentIsWindows) {
+        try {
+            $Worksheet.Cells[$Worksheet.Dimension.Address].AutoFitColumns($MinWidth, $MaxWidth)
+            return
+        }
+        catch {
+            Write-Verbose ("AutoFitColumns unavailable; using heuristic widths. {0}" -f $_.Exception.Message)
+        }
+    }
+
+    $startCol = $Worksheet.Dimension.Start.Column
+    $endCol = $Worksheet.Dimension.End.Column
+    $startRow = $Worksheet.Dimension.Start.Row
+    $endRow = $Worksheet.Dimension.End.Row
+    $sampleEnd = [Math]::Min($endRow, $startRow + [Math]::Max(0, $MaxRowsToSample - 1))
+
+    for ($col = $startCol; $col -le $endCol; $col++) {
+        $maxLen = 8
+        for ($row = $startRow; $row -le $sampleEnd; $row++) {
+            $text = $Worksheet.Cells[$row, $col].Text
+            if (-not [string]::IsNullOrEmpty($text) -and $text.Length -gt $maxLen) {
+                $maxLen = $text.Length
+            }
+        }
+        $width = [Math]::Min($MaxWidth, [Math]::Max($MinWidth, ($maxLen * 1.05) + 2))
+        $Worksheet.Column($col).Width = $width
+    }
+}
+
 function Export-SecurityExcelReport {
     param([Parameter(Mandatory)][string]$ExcelPath)
 
@@ -1297,14 +1361,13 @@ function Export-SecurityExcelReport {
         throw "ImportExcel module is required for Excel output. Install with: Install-Module ImportExcel -Scope CurrentUser"
     }
     Import-Module ImportExcel -ErrorAction Stop
-    Add-Type -AssemblyName System.Drawing -ErrorAction SilentlyContinue
 
-    $skyBlue = [System.Drawing.ColorTranslator]::FromHtml('#87CEFA')
-    $paleBlue = [System.Drawing.ColorTranslator]::FromHtml('#E6F4FD')
-    $darkBlue = [System.Drawing.ColorTranslator]::FromHtml('#0F2744')
-    $criticalColor = [System.Drawing.ColorTranslator]::FromHtml('#B91C1C')
-    $warningColor = [System.Drawing.ColorTranslator]::FromHtml('#B45309')
-    $goodColor = [System.Drawing.ColorTranslator]::FromHtml('#15803D')
+    $skyBlue = Get-AssessmentExcelColor '#87CEFA'
+    $paleBlue = Get-AssessmentExcelColor '#E6F4FD'
+    $darkBlue = Get-AssessmentExcelColor '#0F2744'
+    $criticalColor = Get-AssessmentExcelColor '#B91C1C'
+    $warningColor = Get-AssessmentExcelColor '#B45309'
+    $goodColor = Get-AssessmentExcelColor '#15803D'
     $thinBorder = [OfficeOpenXml.Style.ExcelBorderStyle]::Thin
     $subtitle = "Server: $ServerIP | Generated: $($ReportTimestamp.ToString('yyyy-MM-dd HH:mm:ss'))"
 
@@ -1422,7 +1485,7 @@ function Export-SecurityExcelReport {
             Set-ExcelRange -Worksheet $sectionSheet -Range ($sectionSheet.Cells[2, 1, 2, [Math]::Max($lastColumn, 4)].Address) `
                 -Merge -FontColor $darkBlue
             $sectionSheet.View.FreezePanes(4, 1)
-            $sectionSheet.Cells[$sectionSheet.Dimension.Address].AutoFitColumns(10, 55)
+            Set-AssessmentExcelColumnWidths -Worksheet $sectionSheet -MinWidth 10 -MaxWidth 55
         }
 
         if (@($CollectionErrors).Count -gt 0) {
@@ -1436,7 +1499,7 @@ function Export-SecurityExcelReport {
                 -FontColor $darkBlue -BackgroundColor $skyBlue
             $errSheet.Cells[2, 1].Value = $subtitle
             $errSheet.View.FreezePanes(4, 1)
-            $errSheet.Cells[$errSheet.Dimension.Address].AutoFitColumns(10, 80)
+            Set-AssessmentExcelColumnWidths -Worksheet $errSheet -MinWidth 10 -MaxWidth 80
         }
 
         Close-ExcelPackage $excel
@@ -1467,10 +1530,17 @@ try {
 
     if ($WantExcel) {
         Write-Host "Writing Excel report..." -ForegroundColor Cyan
-        Export-SecurityExcelReport -ExcelPath $ExcelFilePath
-        $excelPathOut = $ExcelFilePath
-        Write-AssessmentLog -Severity INFO -Section 'Report' -Message "Excel written: $ExcelFilePath"
-        Write-Host "Excel: $ExcelFilePath" -ForegroundColor Green
+        try {
+            Export-SecurityExcelReport -ExcelPath $ExcelFilePath
+            $excelPathOut = $ExcelFilePath
+            Write-AssessmentLog -Severity INFO -Section 'Report' -Message "Excel written: $ExcelFilePath"
+            Write-Host "Excel: $ExcelFilePath" -ForegroundColor Green
+        }
+        catch {
+            Write-AssessmentLog -Severity ERROR -Section 'Report' -Message 'Excel export failed.' -ErrorRecord $_
+            Write-Host ("Excel export FAILED: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+            Write-Host 'HTML/log outputs (if requested) were still written.' -ForegroundColor Yellow
+        }
     }
 }
 finally {
