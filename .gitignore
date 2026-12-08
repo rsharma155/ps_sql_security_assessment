@@ -1,0 +1,39 @@
+# PowerShell / .NET
+*.dll
+*.pdb
+*.exe
+*.nupkg
+*.zip
+
+# Secrets & local config
+*.pfx
+*.key
+*.cer
+.env
+*.secret
+credentials*.json
+local.settings.json
+connection*.txt
+
+# Assessment output (generated)
+/output/
+/reports/
+assessment-*.json
+assessment-*.html
+assessment-*.md
+!initial_requirement.md
+
+# IDE / OS
+.vs/
+.vscode/
+.idea/
+*.swp
+*~
+Thumbs.db
+Desktop.ini
+.DS_Store
+
+# Test / temp
+[Tt]emp/
+[Tt]mp/
+*.log
