@@ -111,7 +111,7 @@ $WantExcel = $ResolvedOutputFormat -in @('Excel', 'Both')
 # INITIALIZATION
 # =================================================================================
 
-$ScriptVersion = '0.2.1'
+$ScriptVersion = '0.2.2'
 $AssessmentSqlClientPath = Join-Path $PSScriptRoot 'AssessmentSqlClient.ps1'
 if (-not (Test-Path -LiteralPath $AssessmentSqlClientPath)) {
     throw "SQL client helper not found: $AssessmentSqlClientPath"
@@ -1297,6 +1297,61 @@ function Test-AssessmentIsWindows {
     return ($env:OS -eq 'Windows_NT')
 }
 
+function Test-AssessmentIsMacOS {
+    if (Get-Variable -Name IsMacOS -Scope Global -ErrorAction SilentlyContinue) {
+        return [bool]$IsMacOS
+    }
+    try {
+        return [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform(
+            [System.Runtime.InteropServices.OSPlatform]::OSX)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Open-AssessmentReportFile {
+    <#
+      Invoke-Item is unreliable on PowerShell 7 for macOS/Linux (often throws
+      "Unable to find the specified file" even when the path exists). Use the
+      platform openers instead and never fail the assessment if open fails.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]
+        [string]$Path
+    )
+
+    if ([string]::IsNullOrWhiteSpace($Path)) { return }
+    if (-not (Test-Path -LiteralPath $Path)) {
+        Write-Host ("Report file not found to open: {0}" -f $Path) -ForegroundColor Yellow
+        return
+    }
+
+    try {
+        if (Test-AssessmentIsWindows) {
+            Invoke-Item -LiteralPath $Path
+            return
+        }
+        if (Test-AssessmentIsMacOS) {
+            & /usr/bin/open -- $Path
+            if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+                throw "open exited with code $LASTEXITCODE"
+            }
+            return
+        }
+        if (Get-Command xdg-open -ErrorAction SilentlyContinue) {
+            & xdg-open -- $Path
+            return
+        }
+        Start-Process -FilePath $Path -ErrorAction Stop
+    }
+    catch {
+        Write-Host ("Could not open report automatically: {0}" -f $_.Exception.Message) -ForegroundColor Yellow
+        Write-Host ("Open manually: {0}" -f $Path) -ForegroundColor Yellow
+    }
+}
+
 function Get-AssessmentExcelColor {
     # Prefer System.Drawing when available; fall back to hex strings for ImportExcel on macOS/Linux.
     param([Parameter(Mandatory)][string]$Hex)
@@ -1552,8 +1607,23 @@ Write-AssessmentLog -Severity INFO -Section 'Complete' -Message 'Assessment fini
 Write-Host 'Assessment complete.' -ForegroundColor Green
 
 if ($OpenReport) {
-    $toOpen = if ($htmlPath) { $htmlPath } else { $excelPathOut }
-    if ($toOpen) { Invoke-Item -LiteralPath $toOpen }
+    $toOpen = $null
+    if ($htmlPath -and (Test-Path -LiteralPath $htmlPath)) {
+        $toOpen = $htmlPath
+    }
+    elseif ($excelPathOut -and (Test-Path -LiteralPath $excelPathOut)) {
+        $toOpen = $excelPathOut
+    }
+    elseif ($htmlPath) {
+        $toOpen = $htmlPath
+    }
+    elseif ($excelPathOut) {
+        $toOpen = $excelPathOut
+    }
+
+    if ($toOpen) {
+        Open-AssessmentReportFile -Path $toOpen
+    }
 }
 
 [PSCustomObject]@{
