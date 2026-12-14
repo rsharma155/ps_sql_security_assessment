@@ -34,6 +34,6 @@ SELECT
     END AS BuiltinOrServicePrincipal
 FROM sys.server_principals sp
 LEFT JOIN sys.sql_logins sl ON sp.principal_id = sl.principal_id
-WHERE sp.type IN ('S', 'U', 'G')
+WHERE sp.type IN ('S', 'U', 'G', 'E', 'X')
   AND sp.name NOT LIKE '##%'
 ORDER BY IsSysadmin DESC, WeakPolicyFlag DESC, LoginType, LoginName;

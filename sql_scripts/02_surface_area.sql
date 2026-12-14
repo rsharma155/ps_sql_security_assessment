@@ -1,4 +1,4 @@
-/* SQL_Security_Assessment - Dangerous configuration / surface area */
+/* SQL_Security_Assessment - Dangerous configuration / surface area (+ 2025 AI/REST) */
 SELECT
     c.name AS ConfigurationName,
     CAST(c.value AS int) AS ConfiguredValue,
@@ -12,12 +12,15 @@ SELECT
             'cross db ownership chaining',
             'remote access',
             'scan for startup procs',
-            'Database Mail XPs'
+            'Database Mail XPs',
+            'external rest endpoint enabled',
+            'external AI runtimes enabled'
         ) AND CAST(c.value_in_use AS int) = 1 THEN 'Review'
         WHEN c.name = 'clr enabled' AND CAST(c.value_in_use AS int) = 1 THEN 'Review'
         WHEN c.name = 'clr strict security' AND CAST(c.value_in_use AS int) = 0 THEN 'Review'
         WHEN c.name = 'external scripts enabled' AND CAST(c.value_in_use AS int) = 1 THEN 'Review'
         WHEN c.name = 'default trace enabled' AND CAST(c.value_in_use AS int) = 0 THEN 'Review'
+        WHEN c.name = 'remote admin connections' AND CAST(c.value_in_use AS int) = 1 THEN 'Review'
         ELSE 'OK'
     END AS HardeningHint
 FROM sys.configurations c
@@ -39,6 +42,11 @@ WHERE c.name IN (
     'contained database authentication',
     'filestream access level',
     'Agent XPs',
-    'SMO and DMO XPs'
+    'SMO and DMO XPs',
+    'external rest endpoint enabled',
+    'external AI runtimes enabled',
+    'polybase enabled',
+    'allow polybase export',
+    'hadoop connectivity'
 )
 ORDER BY c.name;
