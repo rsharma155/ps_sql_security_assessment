@@ -35,18 +35,26 @@
     Open the primary report after generation.
 .PARAMETER CertExpiryWarnDays
     Days before certificate expiry to raise a Warning (default 30).
+.PARAMETER d
+    Treat certificate-expiry severity as Development (Warning max). Alias for non-prod labs.
+.PARAMETER p
+    Treat certificate-expiry severity as Production/UAT (Critical allowed for in-use expiry).
+    Default (neither -d nor -p): Auto from edition (Standard/Enterprise => prod-grade; Developer/Express => dev).
 
 .EXAMPLE
     $cred = Get-Credential -UserName SqlSecAssess
     .\Invoke-SqlSecurityAssessment.ps1 -ServerIP '192.168.1.100' -Credential $cred -OpenReport
 
 .EXAMPLE
-    .\Invoke-SqlSecurityAssessment.ps1 -ServerIP 'sql01\PROD' -WindowsAuthentication -o Both
+    .\Invoke-SqlSecurityAssessment.ps1 -ServerIP 'sql01\PROD' -WindowsAuthentication -o Both -p
 
 .EXAMPLE
     $cred = Get-Credential
     .\Invoke-SqlSecurityAssessment.ps1 -ServerIP 'sql01,1433' -Credential $cred `
         -Database 'AppDB,ClaimsDB' -Encrypt -TrustServerCertificate
+
+.EXAMPLE
+    .\Invoke-SqlSecurityAssessment.ps1 -ServerIP 'sql-dev' -WindowsAuthentication -d -OpenReport
 #>
 
 #Requires -Version 5.1
@@ -92,7 +100,15 @@ param(
 
     [Parameter()]
     [ValidateRange(1, 365)]
-    [int]$CertExpiryWarnDays = 30
+    [int]$CertExpiryWarnDays = 30,
+
+    [Parameter()]
+    [Alias('Dev', 'Development')]
+    [switch]$d,
+
+    [Parameter()]
+    [Alias('Prod', 'Production', 'UAT')]
+    [switch]$p
 )
 
 Set-StrictMode -Version Latest
@@ -101,6 +117,10 @@ $ErrorActionPreference = 'Stop'
 if ($PSCmdlet.ParameterSetName -eq 'SqlAuth' -and -not $WindowsAuthentication -and $null -eq $Credential) {
     throw "Provide -Credential for SQL authentication, or use -WindowsAuthentication."
 }
+if ($d -and $p) {
+    throw "Use either -d (Development) or -p (Production/UAT) for certificate severity, not both."
+}
+$CertEnvironmentMode = if ($p) { 'Production' } elseif ($d) { 'Development' } else { 'Auto' }
 $ResolvedOutputFormat = $OutputFormat
 if ($ExportExcel -and $OutputFormat -eq 'Html') {
     $ResolvedOutputFormat = 'Both'
@@ -112,7 +132,7 @@ $WantExcel = $ResolvedOutputFormat -in @('Excel', 'Both')
 # INITIALIZATION
 # =================================================================================
 
-$ScriptVersion = '0.4.0'
+$ScriptVersion = '0.4.2'
 $AssessmentSqlClientPath = Join-Path $PSScriptRoot 'AssessmentSqlClient.ps1'
 if (-not (Test-Path -LiteralPath $AssessmentSqlClientPath)) {
     throw "SQL client helper not found: $AssessmentSqlClientPath"
@@ -275,11 +295,146 @@ function Add-CisResult {
         })
 }
 
+function Get-FirstObject {
+    <#
+      Unwrap a pipeline / @() selection to a single object.
+      Under Set-StrictMode, Object[] does not expose row properties (ValueInUse, etc.),
+      and @($null) is a 1-element array that is not -eq $null.
+    #>
+    param([AllowNull()][AllowEmptyCollection()][object[]]$Items)
+    foreach ($item in @($Items)) {
+        if ($null -ne $item -and -not ($item -is [System.DBNull])) {
+            return $item
+        }
+    }
+    return $null
+}
+
+function Get-ObjectPropertyValue {
+    param(
+        [AllowNull()][object]$Object,
+        [Parameter(Mandatory)][string]$Name
+    )
+    if ($null -eq $Object) { return $null }
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+
 function Get-SurfaceConfigValue {
     param([string]$Name)
-    $row = @($Sections['Surface Area'] | Where-Object { [string]$_.ConfigurationName -eq $Name } | Select-Object -First 1)
+    $row = Get-FirstObject -Items @(
+        $Sections['Surface Area'] |
+            Where-Object { [string](Get-ObjectPropertyValue -Object $_ -Name 'ConfigurationName') -eq $Name }
+    )
     if ($null -eq $row) { return $null }
-    return $row.ValueInUse
+    return (Get-ObjectPropertyValue -Object $row -Name 'ValueInUse')
+}
+
+function Test-IsProductionGradeSqlEdition {
+    param([AllowNull()][string]$Edition)
+    if ([string]::IsNullOrWhiteSpace($Edition)) { return $false }
+    # Standard / Enterprise (and close SKUs) = prod/UAT-style licensing for cert severity.
+    return [bool]($Edition -match 'Enterprise|Standard|Business Intelligence|Datacenter|Evaluation')
+}
+
+function Test-IsDevelopmentSqlEdition {
+    param([AllowNull()][string]$Edition)
+    if ([string]::IsNullOrWhiteSpace($Edition)) { return $false }
+    return [bool]($Edition -match 'Developer|Express|LocalDB|Web')
+}
+
+function Resolve-AssessmentEnvironmentContext {
+    param(
+        [AllowNull()][string]$Edition,
+        [ValidateSet('Auto', 'Production', 'Development')][string]$Requested = 'Auto'
+    )
+
+    $edition = if ($null -eq $Edition) { '' } else { [string]$Edition }
+    $isProdEdition = Test-IsProductionGradeSqlEdition -Edition $edition
+    $isDevEdition = Test-IsDevelopmentSqlEdition -Edition $edition
+
+    switch ($Requested) {
+        'Production' {
+            return [PSCustomObject]@{
+                Label              = 'Production/UAT'
+                EnforceProdCerts   = $true
+                ClassificationNote = 'Forced by -p (Production/UAT certificate severity).'
+                Edition            = $edition
+                Mode               = 'Production'
+            }
+        }
+        'Development' {
+            return [PSCustomObject]@{
+                Label              = 'Development'
+                EnforceProdCerts   = $false
+                ClassificationNote = 'Forced by -d (Development certificate severity; expiry capped at Warning).'
+                Edition            = $edition
+                Mode               = 'Development'
+            }
+        }
+        default {
+            if ($isProdEdition) {
+                return [PSCustomObject]@{
+                    Label              = 'Production/UAT-grade (edition)'
+                    EnforceProdCerts   = $true
+                    ClassificationNote = ("Auto: edition '{0}' is Standard/Enterprise-class — certificate expiry can be Critical. Use -d to force Dev scoring." -f $edition)
+                    Edition            = $edition
+                    Mode               = 'Auto'
+                }
+            }
+            if ($isDevEdition) {
+                return [PSCustomObject]@{
+                    Label              = 'Development (edition)'
+                    EnforceProdCerts   = $false
+                    ClassificationNote = ("Auto: edition '{0}' treated as non-prod — certificate expiry capped at Warning. Use -p for Prod/UAT scoring." -f $edition)
+                    Edition            = $edition
+                    Mode               = 'Auto'
+                }
+            }
+            return [PSCustomObject]@{
+                Label              = 'Unknown (conservative)'
+                EnforceProdCerts   = $true
+                ClassificationNote = ("Auto: edition '{0}' not recognized as Developer/Express — using production-grade certificate severity. Use -d or -p to override." -f $edition)
+                Edition            = $edition
+                Mode               = 'Auto'
+            }
+        }
+    }
+}
+
+function Get-CertificateExpirySeverity {
+    param(
+        [Parameter(Mandatory)][ValidateSet('Expired', 'Expiring')][string]$Kind,
+        [Parameter(Mandatory)][bool]$InUse,
+        [AllowNull()][object]$DaysUntilExpiry,
+        [Parameter(Mandatory)][bool]$EnforceProdCerts
+    )
+    $days = $null
+    if ($null -ne $DaysUntilExpiry -and -not ($DaysUntilExpiry -is [System.DBNull])) {
+        $days = [int]$DaysUntilExpiry
+    }
+
+    if (-not $EnforceProdCerts) {
+        # Dev / Express: never Critical for cert expiry hygiene.
+        if ($Kind -eq 'Expired') { return 'Warning' }
+        if ($null -ne $days -and $days -le 7 -and $InUse) { return 'Warning' }
+        if ($null -ne $days -and $days -le 30) { return 'Info' }
+        return 'Info'
+    }
+
+    # Prod / UAT / Standard|Enterprise: full severity.
+    if ($Kind -eq 'Expired') {
+        return $(if ($InUse) { 'Critical' } else { 'Warning' })
+    }
+    if ($null -eq $days) { return 'Info' }
+    if ($InUse) {
+        if ($days -le 7) { return 'Critical' }
+        if ($days -le 30) { return 'Warning' }
+        return 'Info'
+    }
+    if ($days -le 7) { return 'Warning' }
+    return 'Info'
 }
 
 function Join-Affected {
@@ -588,7 +743,7 @@ $Doc = @{
     PasswordPolicy = 'https://learn.microsoft.com/en-us/sql/relational-databases/security/password-policy'
     SurfaceArea    = 'https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/surface-area-configuration'
     Builds         = 'https://learn.microsoft.com/en-us/lifecycle/products/sql-server'
-    RemoteAccess   = 'https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/configure-remote-server-connections-server-configuration-option'
+    RemoteAccess   = 'https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/configure-the-remote-access-server-configuration-option'
     RestEndpoint   = 'https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-invoke-external-rest-endpoint-transact-sql'
     BackupEncrypt  = 'https://learn.microsoft.com/en-us/sql/relational-databases/backup-restore/backup-encryption'
     AlwaysEnc      = 'https://learn.microsoft.com/en-us/sql/relational-databases/security/encryption/always-encrypted-database-engine'
@@ -608,9 +763,20 @@ if ($TrustServerCertificate) {
         -FurtherReading $Doc.Endpoints -EvidenceSection 'Instance Info'
 }
 
-$instance = @($Sections['Instance Info'] | Select-Object -First 1)
+$instance = Get-FirstObject -Items @($Sections['Instance Info'])
+$editionName = if ($null -ne $instance) { [string](Get-ObjectPropertyValue -Object $instance -Name 'Edition') } else { '' }
+$EnvContext = Resolve-AssessmentEnvironmentContext -Edition $editionName -Requested $CertEnvironmentMode
+$envSwitchLabel = if ($p) { '-p' } elseif ($d) { '-d' } else { '(none / Auto)' }
+Add-Finding -Severity Info -Category 'Assessment Scope' -Item 'Environment classification for certificate severity' `
+    -CheckId 'INST-02' -CisRefs 'CIS §7 / cert lifecycle' `
+    -Detail ("Switch={0}; Mode={1}; Classified as {2}. {3}" -f $envSwitchLabel, $CertEnvironmentMode, $EnvContext.Label, $EnvContext.ClassificationNote) `
+    -Why 'Info because certificate Critical vs Warning depends on whether this instance is treated as Production/UAT-grade or Development.' `
+    -Recommendation 'Use -p for Production/UAT certificate severity, or -d for Development (Warning max). Omit both for Auto from edition.' `
+    -EvidenceSection 'Instance Info' `
+    -AffectedObjects @($EnvContext.Label, $editionName, $envSwitchLabel)
+
 if ($null -ne $instance) {
-    if (Test-FlagOn $instance.WindowsAuthOnly) {
+    if (Test-FlagOn (Get-ObjectPropertyValue -Object $instance -Name 'WindowsAuthOnly')) {
         Add-Finding -Severity Info -Category 'Authentication' -Item 'Windows Authentication Only' `
             -CheckId 'AUTH-01' -CisRefs 'CIS §3' `
             -Detail 'SERVERPROPERTY IsIntegratedSecurityOnly = 1 (Windows auth only).' `
@@ -626,28 +792,33 @@ if ($null -ne $instance) {
             -Recommendation 'Prefer Windows/Entra auth; if Mixed Mode is required, enforce password policy on all SQL logins and audit sa usage.' `
             -FurtherReading $Doc.AuthMode -EvidenceSection 'Instance Info'
     }
-    if (Test-HasValue $instance.ProductVersion) {
+    $productVersion = Get-ObjectPropertyValue -Object $instance -Name 'ProductVersion'
+    if (Test-HasValue $productVersion) {
         Add-Finding -Severity Info -Category 'Patch Posture' -Item 'Product Version' `
             -CheckId 'INST-01' -CisRefs 'CIS §1' `
             -Detail ("Version={0}; Level={1}; Update={2}; Edition={3}" -f `
-                $instance.ProductVersion, $instance.ProductLevel, $instance.ProductUpdateLevel, $instance.Edition) `
+                $productVersion,
+                (Get-ObjectPropertyValue -Object $instance -Name 'ProductLevel'),
+                (Get-ObjectPropertyValue -Object $instance -Name 'ProductUpdateLevel'),
+                $editionName) `
             -Why 'Info to document the exact build under review so patch currency can be verified against Microsoft guidance.' `
             -Recommendation 'Confirm CU/GDR is current against Microsoft build guidance; include drivers, backup agents, and admin tools.' `
             -FurtherReading $Doc.Builds -EvidenceSection 'Instance Info' `
-            -AffectedObjects @("$($instance.ProductVersion) / $($instance.Edition)")
+            -AffectedObjects @("$productVersion / $editionName")
     }
 }
 
 foreach ($cfg in @($Sections['Surface Area'])) {
     $name = [string]$cfg.ConfigurationName
-    $inUse = $cfg.ValueInUse
+    $inUse = Get-ObjectPropertyValue -Object $cfg -Name 'ValueInUse'
+    $configured = Get-ObjectPropertyValue -Object $cfg -Name 'ConfiguredValue'
     switch ($name) {
         'xp_cmdshell' {
             if (Test-FlagOn $inUse) {
                 Add-Finding -Severity Critical -Category 'Surface Area' -Item 'xp_cmdshell enabled' `
                     -CheckId 'SA-01' -CisRefs 'CIS §2' `
                     -Detail 'xp_cmdshell is enabled (value_in_use=1).' `
-                    -Why 'Critical because xp_cmdshell lets privileged T-SQL sessions execute operating-system commands, which is a high-impact remote code execution / lateral-movement path.' `
+                    -Why 'Critical because a compromised or over-privileged SQL session can run OS commands as the SQL service account (shell access, file writes, lateral movement). This is direct host impact, not a hygiene-only finding.' `
                     -Recommendation 'Disable xp_cmdshell unless there is a documented, tightly controlled requirement.' `
                     -FurtherReading $Doc.XpCmdshell -EvidenceSection 'Surface Area'
             }
@@ -657,7 +828,7 @@ foreach ($cfg in @($Sections['Surface Area'])) {
                 Add-Finding -Severity Critical -Category 'Surface Area' -Item 'OLE Automation enabled' `
                     -CheckId 'SA-02' -CisRefs 'CIS §2' `
                     -Detail 'Ole Automation Procedures is enabled.' `
-                    -Why 'Critical because OLE Automation can instantiate COM objects from SQL and is a classic privilege-escalation / host-interaction surface.' `
+                    -Why 'Critical because OLE Automation can create COM objects from T-SQL and interact with the OS/network under the SQL service identity—an established privilege-escalation and host-abuse path.' `
                     -Recommendation 'Disable OLE Automation Procedures.' `
                     -FurtherReading $Doc.OleAutomation -EvidenceSection 'Surface Area'
             }
@@ -703,12 +874,41 @@ foreach ($cfg in @($Sections['Surface Area'])) {
             }
         }
         'remote access' {
+            # Assessed from value_in_use. This option is restart-required (RR):
+            # sp_configure + RECONFIGURE updates ConfiguredValue immediately, but
+            # ValueInUse stays 1 until the Database Engine is restarted.
             if (Test-FlagOn $inUse) {
-                Add-Finding -Severity Warning -Category 'Surface Area' -Item 'Remote access enabled' `
+                $pendingRestart = (Test-HasValue $configured) -and -not (Test-FlagOn $configured)
+                $detail = if ($pendingRestart) {
+                    'remote access value_in_use=1 but configured value=0 (change pending SQL Server restart).'
+                }
+                else {
+                    ("remote access value_in_use={0}; configured={1} (legacy remote servers / linked-server helper surface)." -f $inUse, $configured)
+                }
+                Add-Finding -Severity Warning -Category 'Surface Area' -Item $(if ($pendingRestart) { 'Remote access still in use (restart pending)' } else { 'Remote access enabled' }) `
                     -CheckId 'SA-07' -CisRefs 'CIS §2' `
-                    -Detail 'remote access = 1 (legacy remote servers / linked-server helper surface).' `
-                    -Why 'Warning because the remote access option is a legacy surface-area control that should stay off unless a documented linked-server scenario requires it.' `
-                    -Recommendation 'Disable remote access if unused.' `
+                    -Detail ($detail + ' This does NOT block normal client logins (SSMS, apps, or this assessment over TCP/Windows/SQL auth).') `
+                    -Why 'Warning because the remote access option only controls legacy SQL-to-SQL remote/linked stored-procedure execution paths—not whether you can connect as a client. CIS expects it off unless linked servers/log shipping need it.' `
+                    -Recommendation @'
+Safe to disable for client connectivity. It does not stop SSMS, applications, or this assessment tool from logging in.
+
+Disable with:
+  EXEC sp_configure 'show advanced options', 1; RECONFIGURE;
+  EXEC sp_configure 'remote access', 0; RECONFIGURE;
+Then restart the SQL Server service (required for value_in_use to become 0).
+In SSMS: Server Properties > Connections > clear "Allow remote connections to this server", then restart.
+
+Keep enabled only if you depend on linked servers / certain log-shipping SSMS status jobs.
+Client connectivity is controlled separately by TCP/IP, firewall/NSG, authentication, and encryption—not this option.
+'@ `
+                    -FurtherReading $Doc.RemoteAccess -EvidenceSection 'Surface Area'
+            }
+            elseif ((Test-HasValue $configured) -and (Test-FlagOn $configured) -and -not (Test-FlagOn $inUse)) {
+                Add-Finding -Severity Info -Category 'Surface Area' -Item 'Remote access configured on but not in use' `
+                    -CheckId 'SA-07' -CisRefs 'CIS §2' `
+                    -Detail ("remote access configured={0}; value_in_use={1}." -f $configured, $inUse) `
+                    -Why 'Info because the run value is already off; configured=1 will apply after the next restart unless corrected.' `
+                    -Recommendation 'Set remote access to 0 before the next restart if linked servers/log shipping do not require it.' `
                     -FurtherReading $Doc.RemoteAccess -EvidenceSection 'Surface Area'
             }
         }
@@ -885,7 +1085,7 @@ foreach ($db in @($Sections['Encryption and TDE'])) {
         Add-Finding -Severity Critical -Category 'Database Security' -Item 'TRUSTWORTHY enabled' `
             -CheckId 'DB-01' -CisRefs 'CIS §2' `
             -Detail ("Database '{0}' has TRUSTWORTHY ON (owner={1})." -f $db.DatabaseName, $owner) `
-            -Why 'Critical because TRUSTWORTHY combined with a privileged database owner can escalate into server-level privileges via ownership chaining / impersonation patterns.' `
+            -Why 'Critical because TRUSTWORTHY lets code in that database be trusted by SQL Server; with a privileged DB owner this is a classic path to escalate from database control to instance-level rights (impersonation/module signing abuse).' `
             -Recommendation 'Disable TRUSTWORTHY unless a documented elevation scenario requires it; review owner privileges.' `
             -FurtherReading $Doc.Trustworthy -EvidenceSection 'Encryption and TDE' `
             -AffectedObjects @("DB:$($db.DatabaseName)", "Owner:$owner")
@@ -911,41 +1111,116 @@ foreach ($db in @($Sections['Encryption and TDE'])) {
 }
 
 foreach ($cert in @($Sections['Certificates'])) {
-    $status = [string]$cert.ExpiryStatus
-    $certLabel = "{0}:{1}" -f $cert.ObjectType, $cert.ObjectName
-    $days = if (Test-HasValue $cert.DaysUntilExpiry) { [int]$cert.DaysUntilExpiry } else { $null }
+    $objectType = [string](Get-ObjectPropertyValue -Object $cert -Name 'ObjectType')
+    if ($objectType -ne 'Certificate') {
+        # Asymmetric/symmetric keys do not expire the same way; only score weak length below.
+        if ([string](Get-ObjectPropertyValue -Object $cert -Name 'KeyStrengthHint') -eq 'Weak') {
+            $keyLabel = "{0}:{1}" -f $objectType, (Get-ObjectPropertyValue -Object $cert -Name 'ObjectName')
+            $minBits = if ($objectType -eq 'SymmetricKey') { 128 } else { 2048 }
+            Add-Finding -Severity Warning -Category 'Encryption' -Item 'Weak key length' `
+                -CheckId 'ENC-02' -CisRefs 'CIS §7' `
+                -Detail ("{0} '{1}' key_length={2} algorithm={3} (minimum recommended {4})." -f `
+                    $objectType, (Get-ObjectPropertyValue -Object $cert -Name 'ObjectName'), `
+                    (Get-ObjectPropertyValue -Object $cert -Name 'KeyLength'), `
+                    (Get-ObjectPropertyValue -Object $cert -Name 'AlgorithmDesc'), $minBits) `
+                -Why 'Warning because short keys weaken at-rest encryption relative to modern baseline expectations (AES-128+ / RSA-2048+).' `
+                -Recommendation 'Only recreate keys that are still required. Unused lab keys can be dropped after confirming nothing depends on them.' `
+                -FurtherReading $Doc.Certificates -EvidenceSection 'Certificates' `
+                -AffectedObjects @($keyLabel)
+        }
+        continue
+    }
+
+    $status = [string](Get-ObjectPropertyValue -Object $cert -Name 'ExpiryStatus')
+    $certName = [string](Get-ObjectPropertyValue -Object $cert -Name 'ObjectName')
+    $certLabel = "Certificate:$certName"
+    $inUse = Test-FlagOn (Get-ObjectPropertyValue -Object $cert -Name 'IsInUseHint')
+    $usageBits = @()
+    if (Test-FlagOn (Get-ObjectPropertyValue -Object $cert -Name 'UsedByTde')) { $usageBits += 'TDE' }
+    if (Test-FlagOn (Get-ObjectPropertyValue -Object $cert -Name 'UsedForServiceBrokerDialog')) { $usageBits += 'ServiceBroker' }
+    $usageText = if ($usageBits.Count -gt 0) { ($usageBits -join ', ') } else { 'no TDE/Service Broker usage detected in master' }
+    $days = $null
+    $daysRaw = Get-ObjectPropertyValue -Object $cert -Name 'DaysUntilExpiry'
+    if (Test-HasValue $daysRaw) { $days = [int]$daysRaw }
+
+    $envLabel = [string]$EnvContext.Label
+    $prodCerts = [bool]$EnvContext.EnforceProdCerts
+
     if ($status -eq 'Expired') {
-        Add-Finding -Severity Critical -Category 'Certificates' -Item 'Certificate expired' `
+        $sev = Get-CertificateExpirySeverity -Kind Expired -InUse:$inUse -DaysUntilExpiry $days -EnforceProdCerts:$prodCerts
+        $item = if ($sev -eq 'Critical') {
+            'In-use certificate expired (Production/UAT-grade)'
+        }
+        elseif (-not $prodCerts) {
+            'Expired certificate on Development-class instance'
+        }
+        elseif ($inUse) {
+            'In-use certificate expired'
+        }
+        else {
+            'Unused/expired certificate present'
+        }
+
+        $why = if ($sev -eq 'Critical') {
+            ("Critical because this is a {0} instance and certificate '{1}' appears tied to {2}. On Production/UAT with Standard/Enterprise licensing, an expired in-use cert can block TDE restore/DR, encrypted backup recovery, or Service Broker—immediate operational and security impact." -f $envLabel, $certName, $usageText)
+        }
+        elseif (-not $prodCerts) {
+            ("Warning (not Critical) because edition/environment is classified as {0}. Expired database certificates are common on Developer/Express labs; they are hygiene debt unless tied to live TDE/Service Broker. Re-run with -p if this host is actually Production/UAT." -f $envLabel)
+        }
+        else {
+            ("Warning because certificate '{0}' is expired but no TDE/Service Broker usage was detected in master. Still clean up or document it so operators do not assume it is valid for restore/encryption work." -f $certName)
+        }
+
+        $rec = if ($sev -eq 'Critical') {
+            'Rotate/replace now: create a new certificate, rebind TDE/Service Broker dependents, securely back up cert+private key, then retire the expired cert. Do not leave Production/UAT on expired in-use key material.'
+        }
+        elseif (-not $prodCerts) {
+            'Development-class scoring: prefer dropping unused expired certs after confirming no dependents. Create a new certificate only if something still needs it. Re-run with -p for full Production/UAT Critical severity.'
+        }
+        else {
+            'Confirm nothing depends on it (TDE, encrypted backups, Service Broker, mirroring/AG). If unused, drop after backing up master; if required, rotate. sys.certificates entries are not the Windows TLS cert used for client Force Encryption.'
+        }
+
+        Add-Finding -Severity $sev -Category 'Certificates' -Item $item `
             -CheckId 'CERT-01' -CisRefs 'CIS §7' `
-            -Detail ("{0} '{1}' expired on {2}." -f $cert.ObjectType, $cert.ObjectName, $cert.ExpiryDate) `
-            -Why 'Critical because expired certificates can break TDE/backup/endpoint encryption or force insecure fallbacks.' `
-            -Recommendation 'Rotate/replace the certificate and update dependents (TDE, mirroring, endpoints, AG listeners).' `
+            -Detail ("Certificate '{0}' expired on {1}. Usage hint: {2}. Environment: {3}." -f `
+                $certName, (Get-ObjectPropertyValue -Object $cert -Name 'ExpiryDate'), $usageText, $envLabel) `
+            -Why $why `
+            -Recommendation $rec `
             -FurtherReading $Doc.Certificates -EvidenceSection 'Certificates' `
-            -AffectedObjects @($certLabel)
+            -AffectedObjects @($certLabel, $envLabel)
     }
     elseif ($null -ne $days -and $days -ge 0 -and (
             $status -in @('ExpiringWithin7Days', 'ExpiringWithin15Days', 'ExpiringWithin30Days', 'ExpiringWithin60Days', 'ExpiringSoon') -or
             $days -le [Math]::Max($CertExpiryWarnDays, 60))) {
-        $sev = if ($days -le 7) { 'Critical' } elseif ($days -le 30) { 'Warning' } else { 'Info' }
+        $sev = Get-CertificateExpirySeverity -Kind Expiring -InUse:$inUse -DaysUntilExpiry $days -EnforceProdCerts:$prodCerts
         $tier = if ($days -le 7) { '7' } elseif ($days -le 15) { '15' } elseif ($days -le 30) { '30' } else { '60' }
+        $why = if ($sev -eq 'Critical') {
+            ("Critical because this is a {0} instance, the certificate is in use ({1}), and expiry is within {2} days—rotation must complete before dependents fail." -f $envLabel, $usageText, $tier)
+        }
+        elseif (-not $prodCerts) {
+            ("{0} because Development-class instances cap certificate expiry below Critical; still plan cleanup/rotation if the cert is required." -f $sev)
+        }
+        else {
+            ("{0} because expiry is within {1} days (usage: {2}) on a Production/UAT-grade instance." -f $sev, $tier, $usageText)
+        }
+
         Add-Finding -Severity $sev -Category 'Certificates' -Item ("Certificate expiring within {0} days" -f $tier) `
             -CheckId 'CERT-02' -CisRefs 'CIS §7 / cert lifecycle' `
-            -Detail ("{0} '{1}' expires in {2} day(s) ({3})." -f $cert.ObjectType, $cert.ObjectName, $days, $cert.ExpiryDate) `
-            -Why ("{0} because certificate expiry within the {1}-day alert window risks encryption/auth outages without a renewal plan." -f $sev, $tier) `
-            -Recommendation 'Automate cert inventory alerts at 60/30/15/7 days and rotate before expiry; verify AG listener readiness.' `
+            -Detail ("Certificate '{0}' expires in {1} day(s) ({2}). Usage hint: {3}. Environment: {4}." -f `
+                $certName, $days, (Get-ObjectPropertyValue -Object $cert -Name 'ExpiryDate'), $usageText, $envLabel) `
+            -Why $why `
+            -Recommendation $(if ($inUse -and $prodCerts) {
+                    'Rotate before expiry and verify TDE/endpoint/Service Broker dependents. Keep a secure backup of the certificate and private key.'
+                }
+                elseif (-not $prodCerts) {
+                    'Dev-class host: clean up unused certs or rotate only if still required. Re-run with -p for Production/UAT Critical thresholds.'
+                }
+                else {
+                    'If unused, schedule cleanup instead of renewal. If required, rotate before expiry.'
+                }) `
             -FurtherReading $Doc.Certificates -EvidenceSection 'Certificates' `
-            -AffectedObjects @($certLabel)
-    }
-    if ([string]$cert.KeyStrengthHint -eq 'Weak') {
-        $minBits = if ([string]$cert.ObjectType -eq 'SymmetricKey') { 128 } else { 2048 }
-        Add-Finding -Severity Warning -Category 'Encryption' -Item 'Weak key length' `
-            -CheckId 'ENC-02' -CisRefs 'CIS §7' `
-            -Detail ("{0} '{1}' key_length={2} algorithm={3} (minimum recommended {4})." -f `
-                $cert.ObjectType, $cert.ObjectName, $cert.KeyLength, $cert.AlgorithmDesc, $minBits) `
-            -Why 'Warning because short keys weaken at-rest encryption relative to modern baseline expectations (AES-128+ / RSA-2048+).' `
-            -Recommendation 'Re-create keys with strong algorithms and lengths; prefer OAEP for RSA where supported (SQL 2025 / dbcompat 170).' `
-            -FurtherReading $Doc.Certificates -EvidenceSection 'Certificates' `
-            -AffectedObjects @($certLabel)
+            -AffectedObjects @($certLabel, $envLabel)
     }
 }
 
@@ -1054,7 +1329,12 @@ else {
             -AffectedObjects $auditNames
     }
 }
-$c2 = @($auditRows | Where-Object { $_.AuditObjectType -eq 'C2AuditMode' -and (Test-FlagOn $_.IsEnabled) } | Select-Object -First 1)
+$c2 = Get-FirstObject -Items @(
+    $auditRows | Where-Object {
+        [string](Get-ObjectPropertyValue -Object $_ -Name 'AuditObjectType') -eq 'C2AuditMode' -and
+        (Test-FlagOn (Get-ObjectPropertyValue -Object $_ -Name 'IsEnabled'))
+    }
+)
 if ($null -ne $c2) {
     Add-Finding -Severity Info -Category 'Auditing' -Item 'C2 audit mode enabled' `
         -CheckId 'AUD-03' -CisRefs 'CIS §5' `
@@ -1320,9 +1600,11 @@ elseif ($tcpListeners.Count -gt 0) {
 
 # --- Force Encryption / HideInstance / TDS Strict (registry) ---
 $forceRows = @($Sections['Force Encryption'])
-$forceEnc = @($forceRows | Where-Object { [string]$_.ValueName -eq 'ForceEncryption' } | Select-Object -First 1)
+$forceEnc = Get-FirstObject -Items @(
+    $forceRows | Where-Object { [string](Get-ObjectPropertyValue -Object $_ -Name 'ValueName') -eq 'ForceEncryption' }
+)
 if ($null -ne $forceEnc) {
-    if (Test-FlagOn $forceEnc.ValueData) {
+    if (Test-FlagOn (Get-ObjectPropertyValue -Object $forceEnc -Name 'ValueData')) {
         Add-Finding -Severity Info -Category 'TLS / Endpoints' -Item 'Force Encryption enabled' `
             -CheckId 'TLS-02' -CisRefs 'CIS §7' `
             -Detail 'SuperSocketNetLib ForceEncryption = 1.' `
@@ -1348,8 +1630,10 @@ elseif ($forceRows.Count -eq 0) {
         -FurtherReading $Doc.ForceEncrypt -EvidenceSection 'Force Encryption'
 }
 
-$forceStrict = @($forceRows | Where-Object { [string]$_.ValueName -eq 'ForceStrict' } | Select-Object -First 1)
-if ($null -ne $forceStrict -and (Test-FlagOn $forceStrict.ValueData)) {
+$forceStrict = Get-FirstObject -Items @(
+    $forceRows | Where-Object { [string](Get-ObjectPropertyValue -Object $_ -Name 'ValueName') -eq 'ForceStrict' }
+)
+if ($null -ne $forceStrict -and (Test-FlagOn (Get-ObjectPropertyValue -Object $forceStrict -Name 'ValueData'))) {
     Add-Finding -Severity Info -Category 'TLS / Endpoints' -Item 'Force Strict (TDS 8.0) enabled' `
         -CheckId 'TLS-03' -CisRefs 'CIS §7 / TDS 8.0' `
         -Detail 'ForceStrict = 1 (TLS wraps the TDS handshake).' `
@@ -1366,8 +1650,10 @@ elseif ($null -ne $forceStrict) {
         -FurtherReading $Doc.ForceEncrypt -EvidenceSection 'Force Encryption'
 }
 
-$hideInstance = @($forceRows | Where-Object { [string]$_.ValueName -eq 'HideInstance' } | Select-Object -First 1)
-if ($null -ne $hideInstance -and -not (Test-FlagOn $hideInstance.ValueData)) {
+$hideInstance = Get-FirstObject -Items @(
+    $forceRows | Where-Object { [string](Get-ObjectPropertyValue -Object $_ -Name 'ValueName') -eq 'HideInstance' }
+)
+if ($null -ne $hideInstance -and -not (Test-FlagOn (Get-ObjectPropertyValue -Object $hideInstance -Name 'ValueData'))) {
     Add-Finding -Severity Info -Category 'Network' -Item 'Instance not hidden' `
         -CheckId 'NET-06' -CisRefs 'CIS §2' `
         -Detail 'HideInstance = 0.' `
@@ -1376,8 +1662,10 @@ if ($null -ne $hideInstance -and -not (Test-FlagOn $hideInstance.ValueData)) {
         -FurtherReading $Doc.ForceEncrypt -EvidenceSection 'Force Encryption'
 }
 
-$tlsCert = @($forceRows | Where-Object { [string]$_.ValueName -eq 'Certificate' } | Select-Object -First 1)
-if ($null -ne $tlsCert -and -not (Test-HasValue $tlsCert.ValueData)) {
+$tlsCert = Get-FirstObject -Items @(
+    $forceRows | Where-Object { [string](Get-ObjectPropertyValue -Object $_ -Name 'ValueName') -eq 'Certificate' }
+)
+if ($null -ne $tlsCert -and -not (Test-HasValue (Get-ObjectPropertyValue -Object $tlsCert -Name 'ValueData'))) {
     Add-Finding -Severity Warning -Category 'TLS / Endpoints' -Item 'No TLS certificate thumbprint configured' `
         -CheckId 'TLS-04' -CisRefs 'CIS §7' `
         -Detail 'SuperSocketNetLib Certificate value is empty.' `
@@ -1819,7 +2107,7 @@ function Export-SecurityHtmlReport {
       <div>
         <h1>SQL Server Security Assessment</h1>
         <div class='meta'>Server: $(ConvertTo-HtmlEncoded $ServerIP) | Generated: $($ReportTimestamp.ToString('yyyy-MM-dd HH:mm:ss')) | v$ScriptVersion</div>
-        <div class='meta'>Auth: $(ConvertTo-HtmlEncoded $authModeLabel) | Database scope: $(ConvertTo-HtmlEncoded $DatabaseScopeLabel)</div>
+        <div class='meta'>Auth: $(ConvertTo-HtmlEncoded $authModeLabel) | Database scope: $(ConvertTo-HtmlEncoded $DatabaseScopeLabel) | Cert severity env: $(ConvertTo-HtmlEncoded $EnvContext.Label) ($envSwitchLabel)</div>
       </div>
       <div class='export-actions no-print'>
         <button type='button' id='btnPrintView' class='export-btn'>Export current view to PDF</button>
@@ -2320,6 +2608,7 @@ function Export-SecurityExcelReport {
             @('Generated', $ReportTimestamp.ToString('yyyy-MM-dd HH:mm:ss')),
             @('Auth mode', $authModeLabel),
             @('Database scope', $DatabaseScopeLabel),
+            @('Cert severity env', "$($EnvContext.Label) ($envSwitchLabel)"),
             @('Security Score', "$score / 100"),
             @('Status', $healthLabel),
             @('CIS Pass Rate', "$cisPassRate%"),

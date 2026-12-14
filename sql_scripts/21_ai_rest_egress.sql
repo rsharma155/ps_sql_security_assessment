@@ -1,4 +1,6 @@
-/* SQL_Security_Assessment - SQL 2025 AI/REST egress permissions (CIS 3.15) + external models */
+/* SQL_Security_Assessment - SQL 2025 AI/REST egress permissions (CIS 3.15) + external models
+   Version-safe: sys.database_principals.is_disabled is not present on older engines.
+*/
 SET NOCOUNT ON;
 
 IF OBJECT_ID('tempdb..#AiRestEgress') IS NOT NULL DROP TABLE #AiRestEgress;
@@ -16,29 +18,63 @@ CREATE TABLE #AiRestEgress (
     HardeningHint nvarchar(32) NULL
 );
 
-INSERT INTO #AiRestEgress (
-    ObjectType, PermissionState, PermissionName, ObjectName, SchemaName,
-    GranteeName, GranteeType, GranteeIsDisabled, EndpointUri, IdentityType, HardeningHint
-)
-SELECT
-    N'RestEndpointPermission',
-    pe.state_desc,
-    pe.permission_name,
-    o.name,
-    SCHEMA_NAME(o.schema_id),
-    pr.name,
-    pr.type_desc,
-    pr.is_disabled,
-    NULL,
-    NULL,
-    N'Review'
-FROM sys.database_permissions pe
-INNER JOIN sys.database_principals pr ON pe.grantee_principal_id = pr.principal_id
-INNER JOIN sys.objects o ON pe.major_id = o.object_id
-WHERE pe.class = 1
-  AND o.name = N'sp_invoke_external_rest_endpoint'
-  AND pe.permission_name IN (N'EXECUTE', N'ALL')
-  AND pe.state IN ('G', 'W');
+DECLARE @HasDbPrincipalDisabled bit =
+    CASE WHEN COL_LENGTH('sys.database_principals', 'is_disabled') IS NOT NULL THEN 1 ELSE 0 END;
+
+IF @HasDbPrincipalDisabled = 1
+BEGIN
+    EXEC(N'
+        INSERT INTO #AiRestEgress (
+            ObjectType, PermissionState, PermissionName, ObjectName, SchemaName,
+            GranteeName, GranteeType, GranteeIsDisabled, EndpointUri, IdentityType, HardeningHint
+        )
+        SELECT
+            N''RestEndpointPermission'',
+            pe.state_desc,
+            pe.permission_name,
+            o.name,
+            SCHEMA_NAME(o.schema_id),
+            pr.name,
+            pr.type_desc,
+            pr.is_disabled,
+            NULL,
+            NULL,
+            N''Review''
+        FROM sys.database_permissions pe
+        INNER JOIN sys.database_principals pr ON pe.grantee_principal_id = pr.principal_id
+        INNER JOIN sys.objects o ON pe.major_id = o.object_id
+        WHERE pe.class = 1
+          AND o.name = N''sp_invoke_external_rest_endpoint''
+          AND pe.permission_name IN (N''EXECUTE'', N''ALL'')
+          AND pe.state IN (''G'', ''W'');
+    ');
+END
+ELSE
+BEGIN
+    INSERT INTO #AiRestEgress (
+        ObjectType, PermissionState, PermissionName, ObjectName, SchemaName,
+        GranteeName, GranteeType, GranteeIsDisabled, EndpointUri, IdentityType, HardeningHint
+    )
+    SELECT
+        N'RestEndpointPermission',
+        pe.state_desc,
+        pe.permission_name,
+        o.name,
+        SCHEMA_NAME(o.schema_id),
+        pr.name,
+        pr.type_desc,
+        CAST(0 AS bit),
+        NULL,
+        NULL,
+        N'Review'
+    FROM sys.database_permissions pe
+    INNER JOIN sys.database_principals pr ON pe.grantee_principal_id = pr.principal_id
+    INNER JOIN sys.objects o ON pe.major_id = o.object_id
+    WHERE pe.class = 1
+      AND o.name = N'sp_invoke_external_rest_endpoint'
+      AND pe.permission_name IN (N'EXECUTE', N'ALL')
+      AND pe.state IN ('G', 'W');
+END
 
 INSERT INTO #AiRestEgress (
     ObjectType, PermissionState, PermissionName, ObjectName, SchemaName,
@@ -52,7 +88,7 @@ SELECT
     N'server',
     pr.name,
     pr.type_desc,
-    pr.is_disabled,
+    pr.is_disabled, -- present on sys.server_principals for supported engines
     NULL,
     NULL,
     N'Review'

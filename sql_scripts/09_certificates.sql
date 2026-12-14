@@ -1,4 +1,6 @@
-/* SQL_Security_Assessment - Certificates, asymmetric and symmetric keys (master) */
+/* SQL_Security_Assessment - Certificates, asymmetric and symmetric keys (master)
+   Includes usage hints so expired unused lab certs are not treated like live TDE material.
+*/
 SELECT
     'Certificate' AS ObjectType,
     c.name AS ObjectName,
@@ -26,7 +28,27 @@ SELECT
     CASE WHEN c.pvt_key_encryption_type = 'NA' THEN 0 ELSE 1 END AS HasPrivateKey,
     CAST(NULL AS nvarchar(128)) AS AlgorithmDesc,
     CAST(NULL AS int) AS KeyLength,
-    CAST(NULL AS nvarchar(32)) AS KeyStrengthHint
+    CAST(NULL AS nvarchar(32)) AS KeyStrengthHint,
+    CASE
+        WHEN EXISTS (
+            SELECT 1
+            FROM sys.dm_database_encryption_keys ek
+            WHERE ek.encryptor_thumbprint = c.thumbprint
+        ) THEN 1 ELSE 0
+    END AS UsedByTde,
+    CASE
+        WHEN c.is_active_for_begin_dialog = 1 THEN 1 ELSE 0
+    END AS UsedForServiceBrokerDialog,
+    CASE
+        WHEN EXISTS (
+            SELECT 1
+            FROM sys.dm_database_encryption_keys ek
+            WHERE ek.encryptor_thumbprint = c.thumbprint
+        )
+        OR c.is_active_for_begin_dialog = 1
+            THEN 1
+        ELSE 0
+    END AS IsInUseHint
 FROM sys.certificates c
 LEFT JOIN sys.database_principals sp ON c.principal_id = sp.principal_id
 
@@ -54,7 +76,10 @@ SELECT
         WHEN ak.key_length IS NULL THEN 'Unknown'
         WHEN ak.key_length < 2048 THEN 'Weak'
         ELSE 'OK'
-    END AS KeyStrengthHint
+    END AS KeyStrengthHint,
+    0 AS UsedByTde,
+    0 AS UsedForServiceBrokerDialog,
+    0 AS IsInUseHint
 FROM sys.asymmetric_keys ak
 LEFT JOIN sys.database_principals sp ON ak.principal_id = sp.principal_id
 
@@ -82,7 +107,10 @@ SELECT
         WHEN sk.key_length IS NULL THEN 'Unknown'
         WHEN sk.key_length < 128 THEN 'Weak'
         ELSE 'OK'
-    END AS KeyStrengthHint
+    END AS KeyStrengthHint,
+    0 AS UsedByTde,
+    0 AS UsedForServiceBrokerDialog,
+    0 AS IsInUseHint
 FROM sys.symmetric_keys sk
 LEFT JOIN sys.database_principals sp ON sk.principal_id = sp.principal_id
 WHERE sk.name NOT LIKE '##%'
