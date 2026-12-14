@@ -37,7 +37,7 @@ GRANT VIEW ANY DATABASE TO [SqlSecAssess];
 -- and still use CurrentSessionEncryptOption from dm_exec_connections.
 GO
 
--- Allow reading SQL Agent job metadata
+-- Allow reading SQL Agent job metadata + backup history
 USE [msdb];
 GO
 IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'SqlSecAssess')
@@ -46,19 +46,48 @@ BEGIN
 END
 GO
 ALTER ROLE [db_datareader] ADD MEMBER [SqlSecAssess];
--- SQLAgentReaderRole helps enumerate jobs without owning them
 IF EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N'SQLAgentReaderRole' AND type = 'R')
     ALTER ROLE [SQLAgentReaderRole] ADD MEMBER [SqlSecAssess];
 GO
 
--- Optional: create a user in each user database for orphaned-user / role crawls.
--- Uncomment and adjust as needed, or grant CONNECT via a scripted loop.
-/*
-USE [YourUserDatabase];
-CREATE USER [SqlSecAssess] FOR LOGIN [SqlSecAssess];
+-- REQUIRED for per-database collectors (guest/orphans/roles/public/AE/RLS):
+-- Create a user + CONNECT in every ONLINE user database.
+-- Without this you get: "SqlSecAssess is not able to access the database ... under the current security context."
+USE [master];
+GO
+DECLARE @db sysname;
+DECLARE @sql nvarchar(max);
+DECLARE db_cursor CURSOR LOCAL FAST_FORWARD FOR
+    SELECT name
+    FROM sys.databases
+    WHERE database_id > 4
+      AND state_desc = N'ONLINE'
+      AND ISNULL(is_read_only, 0) = 0
+      AND HAS_DBACCESS(name) = 1;
+
+OPEN db_cursor;
+FETCH NEXT FROM db_cursor INTO @db;
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    SET @sql = N'
+USE ' + QUOTENAME(@db) + N';
+IF NOT EXISTS (SELECT 1 FROM sys.database_principals WHERE name = N''SqlSecAssess'')
+    CREATE USER [SqlSecAssess] FOR LOGIN [SqlSecAssess];
 ALTER ROLE [db_datareader] ADD MEMBER [SqlSecAssess];
--- or: GRANT VIEW DEFINITION TO [SqlSecAssess];
-*/
+';
+    BEGIN TRY
+        EXEC sys.sp_executesql @sql;
+        PRINT N'Granted SqlSecAssess in ' + @db;
+    END TRY
+    BEGIN CATCH
+        PRINT N'SKIP ' + @db + N': ' + ERROR_MESSAGE();
+    END CATCH;
+
+    FETCH NEXT FROM db_cursor INTO @db;
+END
+CLOSE db_cursor;
+DEALLOCATE db_cursor;
+GO
 
 USE [master];
 GO
