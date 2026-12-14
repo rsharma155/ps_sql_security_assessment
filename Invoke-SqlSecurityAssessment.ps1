@@ -5,12 +5,13 @@
 .DESCRIPTION
     Connects remotely with a least-privilege account (SQL or Windows auth) via
     built-in ADO.NET, collects security configuration / access / encryption /
-    certificate / TLS-adjacent / Agent evidence, evaluates findings, and writes
-    HTML and/or Excel reports plus an audit log.
+    certificate / TLS-adjacent / Agent / backup / AI-REST evidence, evaluates
+    findings (CIS-aligned check IDs where practical), and writes HTML and/or
+    Excel reports plus an audit log.
 
     Pattern and reporting style aligned with ps_report_collector
-    (Invoke-SqlInitialAssessment), focused on security P0 checks from
-    initial_requirement.md.
+    (Invoke-SqlInitialAssessment). Coverage tracks initial_requirement.md and
+    SQL_Server_2022_2025_Security_Key_Areas.md.
 
 .PARAMETER ServerIP
     SQL Server host, named instance (host\instance), or host,port.
@@ -111,7 +112,7 @@ $WantExcel = $ResolvedOutputFormat -in @('Excel', 'Both')
 # INITIALIZATION
 # =================================================================================
 
-$ScriptVersion = '0.2.2'
+$ScriptVersion = '0.4.0'
 $AssessmentSqlClientPath = Join-Path $PSScriptRoot 'AssessmentSqlClient.ps1'
 if (-not (Test-Path -LiteralPath $AssessmentSqlClientPath)) {
     throw "SQL client helper not found: $AssessmentSqlClientPath"
@@ -139,6 +140,7 @@ $CriticalIssues = [System.Collections.Generic.List[object]]::new()
 $WarningIssues = [System.Collections.Generic.List[object]]::new()
 $InformationItems = [System.Collections.Generic.List[object]]::new()
 $CollectionErrors = [System.Collections.Generic.List[object]]::new()
+$CisResults = [System.Collections.Generic.List[object]]::new()
 $Sections = [ordered]@{}
 
 $AssessmentSqlFiles = [ordered]@{
@@ -159,6 +161,14 @@ $AssessmentSqlFiles = [ordered]@{
     OrphanedUsers      = '15_orphaned_users.sql'
     DbRoleMembers      = '16_db_role_members.sql'
     AlwaysEncrypted    = '17_always_encrypted.sql'
+    LoginAuditErrorLog = '18_login_audit_errorlogs.sql'
+    BackupEncryption   = '19_backup_encryption.sql'
+    DataProtection     = '20_data_protection.sql'
+    AiRestEgress       = '21_ai_rest_egress.sql'
+    PublicPermissions  = '22_public_permissions.sql'
+    TcpListeners       = '23_tcp_listeners.sql'
+    ForceEncryption    = '24_force_encryption.sql'
+    BackupOperators    = '25_backup_operators.sql'
 }
 
 function Write-AssessmentLog {
@@ -217,6 +227,8 @@ function Add-Finding {
         [string]$Why = '',
         [string]$FurtherReading = '',
         [string]$EvidenceSection = '',
+        [string]$CheckId = '',
+        [string]$CisRefs = '',
         [AllowEmptyCollection()][string[]]$AffectedObjects = @()
     )
 
@@ -230,6 +242,8 @@ function Add-Finding {
         Why              = $Why
         FurtherReading   = $FurtherReading
         EvidenceSection  = $EvidenceSection
+        CheckId          = $CheckId
+        CisRefs          = $CisRefs
         AffectedObjects  = ($affected -join '; ')
         AffectedList     = $affected
     }
@@ -238,6 +252,34 @@ function Add-Finding {
         'Warning'  { $WarningIssues.Add($finding) }
         'Info'     { $InformationItems.Add($finding) }
     }
+}
+
+function Add-CisResult {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$CheckId,
+        [Parameter(Mandatory)][string]$Title,
+        [Parameter(Mandatory)][ValidateSet('Pass', 'Fail', 'Warn', 'NA')][string]$Status,
+        [string]$CisRefs = '',
+        [string]$Detail = '',
+        [string]$EvidenceSection = ''
+    )
+
+    $CisResults.Add([PSCustomObject]@{
+            CheckId         = $CheckId
+            Title           = $Title
+            Status          = $Status
+            CisRefs         = $CisRefs
+            Detail          = $Detail
+            EvidenceSection = $EvidenceSection
+        })
+}
+
+function Get-SurfaceConfigValue {
+    param([string]$Name)
+    $row = @($Sections['Surface Area'] | Where-Object { [string]$_.ConfigurationName -eq $Name } | Select-Object -First 1)
+    if ($null -eq $row) { return $null }
+    return $row.ValueInUse
 }
 
 function Join-Affected {
@@ -508,6 +550,14 @@ Write-AssessmentLog -Severity INFO -Section 'Scope' -Message ("Databases in scop
 [void](Invoke-PerDatabaseAssessmentQuery -Name 'Orphaned Users' -Query (Get-AssessmentSql -Name OrphanedUsers) -DatabaseNames $TargetDatabases)
 [void](Invoke-PerDatabaseAssessmentQuery -Name 'Database Role Members' -Query (Get-AssessmentSql -Name DbRoleMembers) -DatabaseNames $TargetDatabases)
 [void](Invoke-PerDatabaseAssessmentQuery -Name 'Always Encrypted' -Query (Get-AssessmentSql -Name AlwaysEncrypted) -DatabaseNames $TargetDatabases)
+[void](Invoke-AssessmentQuery -Name 'Login Audit and Error Logs' -Query (Get-AssessmentSql -Name LoginAuditErrorLog))
+[void](Invoke-AssessmentQuery -Name 'Backup Encryption' -Query (Get-AssessmentSql -Name BackupEncryption) -Database 'msdb')
+[void](Invoke-PerDatabaseAssessmentQuery -Name 'Data Protection' -Query (Get-AssessmentSql -Name DataProtection) -DatabaseNames $TargetDatabases)
+[void](Invoke-AssessmentQuery -Name 'AI REST Egress' -Query (Get-AssessmentSql -Name AiRestEgress))
+[void](Invoke-PerDatabaseAssessmentQuery -Name 'Public Permissions' -Query (Get-AssessmentSql -Name PublicPermissions) -DatabaseNames $TargetDatabases)
+[void](Invoke-AssessmentQuery -Name 'TCP Listeners' -Query (Get-AssessmentSql -Name TcpListeners))
+[void](Invoke-AssessmentQuery -Name 'Force Encryption' -Query (Get-AssessmentSql -Name ForceEncryption))
+[void](Invoke-AssessmentQuery -Name 'Backup Operators' -Query (Get-AssessmentSql -Name BackupOperators) -Database 'msdb')
 
 #endregion
 
@@ -538,30 +588,51 @@ $Doc = @{
     PasswordPolicy = 'https://learn.microsoft.com/en-us/sql/relational-databases/security/password-policy'
     SurfaceArea    = 'https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/surface-area-configuration'
     Builds         = 'https://learn.microsoft.com/en-us/lifecycle/products/sql-server'
+    RemoteAccess   = 'https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/configure-remote-server-connections-server-configuration-option'
+    RestEndpoint   = 'https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sp-invoke-external-rest-endpoint-transact-sql'
+    BackupEncrypt  = 'https://learn.microsoft.com/en-us/sql/relational-databases/backup-restore/backup-encryption'
+    AlwaysEnc      = 'https://learn.microsoft.com/en-us/sql/relational-databases/security/encryption/always-encrypted-database-engine'
+    Rls            = 'https://learn.microsoft.com/en-us/sql/relational-databases/security/row-level-security'
+    ErrorLogs      = 'https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/scm-services-configure-sql-server-error-logs'
+    LoginAudit     = 'https://learn.microsoft.com/en-us/sql/relational-databases/security/sql-server-security-best-practices'
+    ForceEncrypt   = 'https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/configure-sql-server-encryption'
+    Listeners      = 'https://learn.microsoft.com/en-us/sql/relational-databases/system-dynamic-management-views/sys-dm-tcp-listener-states-transact-sql'
+}
+
+if ($TrustServerCertificate) {
+    Add-Finding -Severity Warning -Category 'TLS / Endpoints' -Item 'Assessment used TrustServerCertificate' `
+        -CheckId 'TLS-CLIENT-01' -CisRefs 'CIS §7 (encryption in transit)' `
+        -Detail 'This assessment connected with TrustServerCertificate=True (encryption without CA validation).' `
+        -Why 'Warning because encryption without certificate validation can still allow MITM; production clients should use Encrypt=True and TrustServerCertificate=False with a CA-issued cert.' `
+        -Recommendation 'Use a CA certificate with correct SAN; clients should set Encrypt=True; TrustServerCertificate=False. Reserve TrustServerCertificate for labs only.' `
+        -FurtherReading $Doc.Endpoints -EvidenceSection 'Instance Info'
 }
 
 $instance = @($Sections['Instance Info'] | Select-Object -First 1)
 if ($null -ne $instance) {
     if (Test-FlagOn $instance.WindowsAuthOnly) {
         Add-Finding -Severity Info -Category 'Authentication' -Item 'Windows Authentication Only' `
+            -CheckId 'AUTH-01' -CisRefs 'CIS §3' `
             -Detail 'SERVERPROPERTY IsIntegratedSecurityOnly = 1 (Windows auth only).' `
             -Why 'Info because this is the preferred authentication posture for domain environments; recorded for inventory.' `
-            -Recommendation 'Keep Windows Authentication Only unless Mixed Mode is explicitly required.' `
+            -Recommendation 'Keep Windows Authentication Only unless Mixed Mode is explicitly required. Prefer Entra/Windows over SQL auth.' `
             -FurtherReading $Doc.AuthMode -EvidenceSection 'Instance Info'
     }
     else {
         Add-Finding -Severity Warning -Category 'Authentication' -Item 'Mixed Mode Authentication' `
+            -CheckId 'AUTH-01' -CisRefs 'CIS §3' `
             -Detail 'SQL Server is not Windows-authentication-only (Mixed Mode likely enabled).' `
             -Why 'Warning because Mixed Mode allows SQL logins, which expands credential-stuffing and weak-password attack surface compared with Windows-only auth.' `
-            -Recommendation 'Prefer Windows auth; if Mixed Mode is required, enforce password policy on all SQL logins and audit sa usage.' `
+            -Recommendation 'Prefer Windows/Entra auth; if Mixed Mode is required, enforce password policy on all SQL logins and audit sa usage.' `
             -FurtherReading $Doc.AuthMode -EvidenceSection 'Instance Info'
     }
     if (Test-HasValue $instance.ProductVersion) {
         Add-Finding -Severity Info -Category 'Patch Posture' -Item 'Product Version' `
+            -CheckId 'INST-01' -CisRefs 'CIS §1' `
             -Detail ("Version={0}; Level={1}; Update={2}; Edition={3}" -f `
                 $instance.ProductVersion, $instance.ProductLevel, $instance.ProductUpdateLevel, $instance.Edition) `
             -Why 'Info to document the exact build under review so patch currency can be verified against Microsoft guidance.' `
-            -Recommendation 'Confirm CU/GDR is current against Microsoft build guidance.' `
+            -Recommendation 'Confirm CU/GDR is current against Microsoft build guidance; include drivers, backup agents, and admin tools.' `
             -FurtherReading $Doc.Builds -EvidenceSection 'Instance Info' `
             -AffectedObjects @("$($instance.ProductVersion) / $($instance.Edition)")
     }
@@ -574,6 +645,7 @@ foreach ($cfg in @($Sections['Surface Area'])) {
         'xp_cmdshell' {
             if (Test-FlagOn $inUse) {
                 Add-Finding -Severity Critical -Category 'Surface Area' -Item 'xp_cmdshell enabled' `
+                    -CheckId 'SA-01' -CisRefs 'CIS §2' `
                     -Detail 'xp_cmdshell is enabled (value_in_use=1).' `
                     -Why 'Critical because xp_cmdshell lets privileged T-SQL sessions execute operating-system commands, which is a high-impact remote code execution / lateral-movement path.' `
                     -Recommendation 'Disable xp_cmdshell unless there is a documented, tightly controlled requirement.' `
@@ -583,6 +655,7 @@ foreach ($cfg in @($Sections['Surface Area'])) {
         'Ole Automation Procedures' {
             if (Test-FlagOn $inUse) {
                 Add-Finding -Severity Critical -Category 'Surface Area' -Item 'OLE Automation enabled' `
+                    -CheckId 'SA-02' -CisRefs 'CIS §2' `
                     -Detail 'Ole Automation Procedures is enabled.' `
                     -Why 'Critical because OLE Automation can instantiate COM objects from SQL and is a classic privilege-escalation / host-interaction surface.' `
                     -Recommendation 'Disable OLE Automation Procedures.' `
@@ -592,6 +665,7 @@ foreach ($cfg in @($Sections['Surface Area'])) {
         'Ad Hoc Distributed Queries' {
             if (Test-FlagOn $inUse) {
                 Add-Finding -Severity Warning -Category 'Surface Area' -Item 'Ad Hoc Distributed Queries enabled' `
+                    -CheckId 'SA-03' -CisRefs 'CIS §2' `
                     -Detail 'Ad Hoc Distributed Queries is enabled (OPENROWSET/OPENDATASOURCE risk).' `
                     -Why 'Warning because OPENROWSET/OPENDATASOURCE can reach arbitrary remote data sources without a controlled linked-server definition.' `
                     -Recommendation 'Disable unless required; prefer linked servers with least privilege.' `
@@ -601,24 +675,57 @@ foreach ($cfg in @($Sections['Surface Area'])) {
         'clr enabled' {
             if (Test-FlagOn $inUse) {
                 Add-Finding -Severity Warning -Category 'Surface Area' -Item 'CLR enabled' `
+                    -CheckId 'SA-04' -CisRefs 'CIS §2' `
                     -Detail 'clr enabled = 1.' `
                     -Why 'Warning because CLR widens the attack surface with .NET assemblies inside the engine; unused CLR should stay off.' `
-                    -Recommendation 'Disable CLR if unused; ensure clr strict security is on when CLR is required.' `
+                    -Recommendation 'Disable CLR if unused; ensure clr strict security is on when CLR is required; assemblies should be SAFE only if CLR is required.' `
+                    -FurtherReading $Doc.Clr -EvidenceSection 'Surface Area'
+            }
+        }
+        'clr strict security' {
+            if (-not (Test-FlagOn $inUse)) {
+                Add-Finding -Severity Warning -Category 'Surface Area' -Item 'CLR strict security off' `
+                    -CheckId 'SA-05' -CisRefs 'CIS §2' `
+                    -Detail 'clr strict security = 0.' `
+                    -Why 'Warning because without CLR strict security, unsigned/unsafe assemblies are easier to load when CLR is in use.' `
+                    -Recommendation 'Enable clr strict security whenever CLR remains enabled.' `
                     -FurtherReading $Doc.Clr -EvidenceSection 'Surface Area'
             }
         }
         'cross db ownership chaining' {
             if (Test-FlagOn $inUse) {
                 Add-Finding -Severity Warning -Category 'Surface Area' -Item 'Cross DB ownership chaining' `
+                    -CheckId 'SA-06' -CisRefs 'CIS §2' `
                     -Detail 'Server-level cross db ownership chaining is enabled.' `
                     -Why 'Warning because server-wide ownership chaining can unintentionally allow privilege paths across databases.' `
                     -Recommendation 'Disable server-level chaining; enable only per database when justified.' `
                     -FurtherReading $Doc.Chaining -EvidenceSection 'Surface Area'
             }
         }
+        'remote access' {
+            if (Test-FlagOn $inUse) {
+                Add-Finding -Severity Warning -Category 'Surface Area' -Item 'Remote access enabled' `
+                    -CheckId 'SA-07' -CisRefs 'CIS §2' `
+                    -Detail 'remote access = 1 (legacy remote servers / linked-server helper surface).' `
+                    -Why 'Warning because the remote access option is a legacy surface-area control that should stay off unless a documented linked-server scenario requires it.' `
+                    -Recommendation 'Disable remote access if unused.' `
+                    -FurtherReading $Doc.RemoteAccess -EvidenceSection 'Surface Area'
+            }
+        }
+        'remote admin connections' {
+            if (Test-FlagOn $inUse) {
+                Add-Finding -Severity Info -Category 'Surface Area' -Item 'Remote admin connections enabled' `
+                    -CheckId 'SA-08' -CisRefs 'CIS §2' `
+                    -Detail 'remote admin connections = 1 (DAC allowed remotely).' `
+                    -Why 'Info because remote DAC can help break-glass recovery but expands the privileged admin network surface.' `
+                    -Recommendation 'Prefer local DAC only unless remote DAC is required and tightly firewalled.' `
+                    -FurtherReading $Doc.SurfaceArea -EvidenceSection 'Surface Area'
+            }
+        }
         'external scripts enabled' {
             if (Test-FlagOn $inUse) {
                 Add-Finding -Severity Warning -Category 'Surface Area' -Item 'External scripts enabled' `
+                    -CheckId 'SA-09' -CisRefs 'CIS §2' `
                     -Detail 'external scripts enabled = 1 (R/Python/Java).' `
                     -Why 'Warning because external script runtimes increase host execution surface beyond T-SQL.' `
                     -Recommendation 'Disable if unused; restrict who can execute external scripts.' `
@@ -628,6 +735,7 @@ foreach ($cfg in @($Sections['Surface Area'])) {
         'scan for startup procs' {
             if (Test-FlagOn $inUse) {
                 Add-Finding -Severity Warning -Category 'Surface Area' -Item 'Scan for startup procs' `
+                    -CheckId 'SA-10' -CisRefs 'CIS §2' `
                     -Detail 'scan for startup procs is enabled.' `
                     -Why 'Warning because startup procedures run automatically at service start and are a persistence technique if abused.' `
                     -Recommendation 'Disable unless startup procedures are intentionally used and reviewed.' `
@@ -637,6 +745,7 @@ foreach ($cfg in @($Sections['Surface Area'])) {
         'default trace enabled' {
             if (-not (Test-FlagOn $inUse)) {
                 Add-Finding -Severity Warning -Category 'Auditing' -Item 'Default trace disabled' `
+                    -CheckId 'AUD-01' -CisRefs 'CIS §5' `
                     -Detail 'default trace enabled = 0.' `
                     -Why 'Warning because disabling the default trace removes a low-overhead forensic breadcrumb trail unless replaced by Audit/XE.' `
                     -Recommendation 'Enable default trace or ensure equivalent Extended Events / Audit coverage.' `
@@ -646,9 +755,40 @@ foreach ($cfg in @($Sections['Surface Area'])) {
         'Database Mail XPs' {
             if (Test-FlagOn $inUse) {
                 Add-Finding -Severity Info -Category 'Surface Area' -Item 'Database Mail XPs enabled' `
+                    -CheckId 'SA-11' -CisRefs 'CIS §2' `
                     -Detail 'Database Mail XPs is enabled.' `
                     -Why 'Info because Database Mail is often legitimate, but SMTP profiles can still be abused for data exfiltration if misconfigured.' `
                     -Recommendation 'Confirm profiles/accounts are locked down and still required.' `
+                    -FurtherReading $Doc.SurfaceArea -EvidenceSection 'Surface Area'
+            }
+        }
+        'external rest endpoint enabled' {
+            if (Test-FlagOn $inUse) {
+                Add-Finding -Severity Warning -Category 'AI / REST Egress' -Item 'External REST endpoint enabled' `
+                    -CheckId 'AI-01' -CisRefs 'CIS 2025 §2 / §3.15' `
+                    -Detail 'external rest endpoint enabled = 1.' `
+                    -Why 'Warning because REST egress is a new loading-dock door for data exfiltration on SQL Server 2022/2025; keep off unless required.' `
+                    -Recommendation 'Disable unless required; restrict EXECUTE on sp_invoke_external_rest_endpoint and prefer managed identity over API keys.' `
+                    -FurtherReading $Doc.RestEndpoint -EvidenceSection 'Surface Area'
+            }
+        }
+        'external AI runtimes enabled' {
+            if (Test-FlagOn $inUse) {
+                Add-Finding -Severity Warning -Category 'AI / REST Egress' -Item 'External AI runtimes enabled' `
+                    -CheckId 'AI-02' -CisRefs 'CIS 2025 / SQL 2025 AI' `
+                    -Detail 'external AI runtimes enabled = 1.' `
+                    -Why 'Warning because external AI runtimes can send query/context data outside the instance boundary.' `
+                    -Recommendation 'Disable unless required; keep AI behind RLS/TDE/DDM/audit; never send prod PII to consumer AI.' `
+                    -FurtherReading $Doc.RestEndpoint -EvidenceSection 'Surface Area'
+            }
+        }
+        'allow polybase export' {
+            if (Test-FlagOn $inUse) {
+                Add-Finding -Severity Warning -Category 'AI / REST Egress' -Item 'PolyBase export allowed' `
+                    -CheckId 'AI-03' -CisRefs 'Research egress / CIS §2' `
+                    -Detail 'allow polybase export = 1.' `
+                    -Why 'Warning because PolyBase export can push data out of the estate to external data sources.' `
+                    -Recommendation 'Disable export unless governed; review which identities can push data.' `
                     -FurtherReading $Doc.SurfaceArea -EvidenceSection 'Surface Area'
             }
         }
@@ -658,17 +798,50 @@ foreach ($cfg in @($Sections['Surface Area'])) {
 $sysadmins = @($Sections['Server Role Membership'] | Where-Object { $_.RoleName -eq 'sysadmin' })
 if ($sysadmins.Count -gt 0) {
     $sysadminNames = @(Join-Affected ($sysadmins | ForEach-Object { [string]$_.MemberName }))
-    Add-Finding -Severity Warning -Category 'Privileges' -Item 'sysadmin membership' `
+    $sysadminSeverity = if ($sysadmins.Count -gt 4) { 'Warning' } else { 'Info' }
+    Add-Finding -Severity $sysadminSeverity -Category 'Privileges' -Item 'sysadmin membership' `
+        -CheckId 'PRIV-01' -CisRefs 'CIS §3' `
         -Detail ("{0} principal(s) in sysadmin." -f $sysadmins.Count) `
-        -Why 'Warning because every sysadmin member has unrestricted control of the instance; membership should be minimal and intentional.' `
-        -Recommendation 'Reduce sysadmin membership to break-glass / DBA accounts only; use least-privilege roles elsewhere.' `
+        -Why ("{0} because every sysadmin member has unrestricted control of the instance; membership should be minimal and intentional." -f $sysadminSeverity) `
+        -Recommendation 'Reduce sysadmin membership to break-glass / named DBA accounts only; use least-privilege roles elsewhere; prefer JIT/PAM for vendors.' `
         -FurtherReading $Doc.ServerRoles -EvidenceSection 'Server Role Membership' `
         -AffectedObjects $sysadminNames
+}
+
+$controlServer = @($Sections['Server Permissions'] | Where-Object {
+        ([string]$_.PermissionName -eq 'CONTROL SERVER') -and ([string]$_.PermissionState -match 'GRANT')
+    })
+if ($controlServer.Count -gt 0) {
+    $csNames = @(Join-Affected ($controlServer | ForEach-Object { [string]$_.GranteeName }))
+    Add-Finding -Severity Warning -Category 'Privileges' -Item 'CONTROL SERVER granted' `
+        -CheckId 'PRIV-02' -CisRefs 'CIS §3' `
+        -Detail ("{0} GRANT of CONTROL SERVER found." -f $controlServer.Count) `
+        -Why 'Warning because CONTROL SERVER is effectively instance-wide superuser rights outside fixed role membership.' `
+        -Recommendation 'Revoke CONTROL SERVER from non-break-glass principals; prefer narrower server permissions.' `
+        -FurtherReading $Doc.ServerRoles -EvidenceSection 'Server Permissions' `
+        -AffectedObjects $csNames
+}
+
+$builtinLogins = @($Sections['Logins'] | Where-Object {
+        (Test-FlagOn $_.BuiltinOrServicePrincipal) -and
+        ([string]$_.LoginName -match 'BUILTIN\\Administrators|NT AUTHORITY\\SYSTEM') -and
+        -not (Test-FlagOn $_.IsDisabled)
+    })
+if ($builtinLogins.Count -gt 0) {
+    $builtinNames = @(Join-Affected ($builtinLogins | ForEach-Object { [string]$_.LoginName }))
+    Add-Finding -Severity Warning -Category 'Authentication' -Item 'Builtin / local admin SQL login' `
+        -CheckId 'AUTH-02' -CisRefs 'CIS §3' `
+        -Detail ("{0} builtin/local system principal(s) present as SQL login(s)." -f $builtinLogins.Count) `
+        -Why 'Warning because BUILTIN\Administrators / SYSTEM logins couple host admin rights to SQL access and violate least privilege.' `
+        -Recommendation 'Remove BUILTIN\Administrators and similar local groups as SQL logins; use named Windows/Entra groups.' `
+        -FurtherReading $Doc.AuthMode -EvidenceSection 'Logins' `
+        -AffectedObjects $builtinNames
 }
 
 foreach ($login in @($Sections['Logins'])) {
     if ((Test-FlagOn $login.IsSa) -and -not (Test-FlagOn $login.IsDisabled)) {
         Add-Finding -Severity Warning -Category 'Authentication' -Item 'sa login enabled' `
+            -CheckId 'AUTH-03' -CisRefs 'CIS §2 / §3' `
             -Detail 'The sa login exists and is not disabled.' `
             -Why 'Warning because the well-known sa principal is a frequent brute-force target when Mixed Mode is enabled.' `
             -Recommendation 'Disable sa (or rename + disable) when Windows auth / other admin logins are available.' `
@@ -677,17 +850,30 @@ foreach ($login in @($Sections['Logins'])) {
     }
     if ((Test-FlagOn $login.WeakPolicyFlag) -and -not (Test-FlagOn $login.IsDisabled)) {
         Add-Finding -Severity Warning -Category 'Authentication' -Item 'SQL login without password policy' `
+            -CheckId 'PWD-01' -CisRefs 'CIS §4' `
             -Detail ("Login '{0}' has CHECK_POLICY off." -f $login.LoginName) `
             -Why 'Warning because CHECK_POLICY off allows weak or non-expiring SQL passwords that are easier to compromise.' `
             -Recommendation 'Enable CHECK_POLICY (and CHECK_EXPIRATION where appropriate) for SQL logins.' `
             -FurtherReading $Doc.PasswordPolicy -EvidenceSection 'Logins' `
             -AffectedObjects @([string]$login.LoginName)
     }
+    if (($login.LoginType -eq 'SQL_LOGIN') -and -not (Test-FlagOn $login.IsDisabled) -and
+        (Test-HasValue $login.IsExpirationChecked) -and -not (Test-FlagOn $login.IsExpirationChecked) -and
+        -not (Test-FlagOn $login.WeakPolicyFlag)) {
+        Add-Finding -Severity Warning -Category 'Authentication' -Item 'SQL login without password expiration' `
+            -CheckId 'PWD-02' -CisRefs 'CIS §4' `
+            -Detail ("Login '{0}' has CHECK_EXPIRATION off." -f $login.LoginName) `
+            -Why 'Warning because passwords that never expire accumulate long-lived credential risk for SQL-authenticated accounts.' `
+            -Recommendation 'Enable CHECK_EXPIRATION for SQL logins unless a documented service-account exception exists.' `
+            -FurtherReading $Doc.PasswordPolicy -EvidenceSection 'Logins' `
+            -AffectedObjects @([string]$login.LoginName)
+    }
     if ((Test-FlagOn $login.IsSysadmin) -and ($login.LoginType -eq 'SQL_LOGIN') -and -not (Test-FlagOn $login.IsDisabled) -and -not (Test-FlagOn $login.IsSa)) {
         Add-Finding -Severity Warning -Category 'Privileges' -Item 'SQL login in sysadmin' `
+            -CheckId 'PRIV-03' -CisRefs 'CIS §3' `
             -Detail ("SQL login '{0}' is a member of sysadmin." -f $login.LoginName) `
             -Why 'Warning because a standing SQL-authenticated sysadmin combines password-based auth with full instance control.' `
-            -Recommendation 'Prefer Windows group-based DBA access; avoid standing SQL sysadmin logins.' `
+            -Recommendation 'Prefer Windows/Entra group-based DBA access; avoid standing SQL sysadmin logins.' `
             -FurtherReading $Doc.ServerRoles -EvidenceSection 'Logins' `
             -AffectedObjects @([string]$login.LoginName)
     }
@@ -697,6 +883,7 @@ foreach ($db in @($Sections['Encryption and TDE'])) {
     if ((Test-FlagOn $db.Trustworthy) -and $db.DatabaseName -notin @('msdb')) {
         $owner = if (Test-HasValue $db.OwnerLoginName) { [string]$db.OwnerLoginName } else { '(unknown owner)' }
         Add-Finding -Severity Critical -Category 'Database Security' -Item 'TRUSTWORTHY enabled' `
+            -CheckId 'DB-01' -CisRefs 'CIS §2' `
             -Detail ("Database '{0}' has TRUSTWORTHY ON (owner={1})." -f $db.DatabaseName, $owner) `
             -Why 'Critical because TRUSTWORTHY combined with a privileged database owner can escalate into server-level privileges via ownership chaining / impersonation patterns.' `
             -Recommendation 'Disable TRUSTWORTHY unless a documented elevation scenario requires it; review owner privileges.' `
@@ -705,14 +892,16 @@ foreach ($db in @($Sections['Encryption and TDE'])) {
     }
     if ($db.DatabaseId -gt 4 -and -not (Test-FlagOn $db.TdeEnabled)) {
         Add-Finding -Severity Info -Category 'Encryption' -Item 'TDE not enabled' `
+            -CheckId 'ENC-01' -CisRefs 'CIS §7' `
             -Detail ("User database '{0}' is not encrypted with TDE." -f $db.DatabaseName) `
             -Why 'Info because absence of TDE is not always a defect (other encryption may exist), but sensitive databases should encrypt data at rest.' `
-            -Recommendation 'Enable TDE (or equivalent) for databases with sensitive data at rest.' `
+            -Recommendation 'Enable TDE (or equivalent) for databases with sensitive data at rest; pair with encrypted backups.' `
             -FurtherReading $Doc.Tde -EvidenceSection 'Encryption and TDE' `
             -AffectedObjects @("DB:$($db.DatabaseName)")
     }
     if ((Test-FlagOn $db.DbChaining) -and $db.DatabaseId -gt 4) {
         Add-Finding -Severity Warning -Category 'Database Security' -Item 'DB ownership chaining on' `
+            -CheckId 'DB-02' -CisRefs 'CIS §2' `
             -Detail ("Database '{0}' has DB_CHAINING ON." -f $db.DatabaseName) `
             -Why 'Warning because database-level ownership chaining can hide cross-object permission checks inside the database boundary.' `
             -Recommendation 'Disable DB_CHAINING unless intentionally used between trusted databases.' `
@@ -724,20 +913,37 @@ foreach ($db in @($Sections['Encryption and TDE'])) {
 foreach ($cert in @($Sections['Certificates'])) {
     $status = [string]$cert.ExpiryStatus
     $certLabel = "{0}:{1}" -f $cert.ObjectType, $cert.ObjectName
+    $days = if (Test-HasValue $cert.DaysUntilExpiry) { [int]$cert.DaysUntilExpiry } else { $null }
     if ($status -eq 'Expired') {
         Add-Finding -Severity Critical -Category 'Certificates' -Item 'Certificate expired' `
+            -CheckId 'CERT-01' -CisRefs 'CIS §7' `
             -Detail ("{0} '{1}' expired on {2}." -f $cert.ObjectType, $cert.ObjectName, $cert.ExpiryDate) `
             -Why 'Critical because expired certificates can break TDE/backup/endpoint encryption or force insecure fallbacks.' `
-            -Recommendation 'Rotate/replace the certificate and update dependents (TDE, mirroring, endpoints, etc.).' `
+            -Recommendation 'Rotate/replace the certificate and update dependents (TDE, mirroring, endpoints, AG listeners).' `
             -FurtherReading $Doc.Certificates -EvidenceSection 'Certificates' `
             -AffectedObjects @($certLabel)
     }
-    elseif ($status -eq 'ExpiringSoon' -or (
-            (Test-HasValue $cert.DaysUntilExpiry) -and [int]$cert.DaysUntilExpiry -le $CertExpiryWarnDays -and [int]$cert.DaysUntilExpiry -ge 0)) {
-        Add-Finding -Severity Warning -Category 'Certificates' -Item 'Certificate expiring soon' `
-            -Detail ("{0} '{1}' expires in {2} day(s) ({3})." -f $cert.ObjectType, $cert.ObjectName, $cert.DaysUntilExpiry, $cert.ExpiryDate) `
-            -Why 'Warning because certificate expiry is imminent and rotation usually requires coordinated downtime or key-management steps.' `
-            -Recommendation 'Plan certificate rotation before expiry.' `
+    elseif ($null -ne $days -and $days -ge 0 -and (
+            $status -in @('ExpiringWithin7Days', 'ExpiringWithin15Days', 'ExpiringWithin30Days', 'ExpiringWithin60Days', 'ExpiringSoon') -or
+            $days -le [Math]::Max($CertExpiryWarnDays, 60))) {
+        $sev = if ($days -le 7) { 'Critical' } elseif ($days -le 30) { 'Warning' } else { 'Info' }
+        $tier = if ($days -le 7) { '7' } elseif ($days -le 15) { '15' } elseif ($days -le 30) { '30' } else { '60' }
+        Add-Finding -Severity $sev -Category 'Certificates' -Item ("Certificate expiring within {0} days" -f $tier) `
+            -CheckId 'CERT-02' -CisRefs 'CIS §7 / cert lifecycle' `
+            -Detail ("{0} '{1}' expires in {2} day(s) ({3})." -f $cert.ObjectType, $cert.ObjectName, $days, $cert.ExpiryDate) `
+            -Why ("{0} because certificate expiry within the {1}-day alert window risks encryption/auth outages without a renewal plan." -f $sev, $tier) `
+            -Recommendation 'Automate cert inventory alerts at 60/30/15/7 days and rotate before expiry; verify AG listener readiness.' `
+            -FurtherReading $Doc.Certificates -EvidenceSection 'Certificates' `
+            -AffectedObjects @($certLabel)
+    }
+    if ([string]$cert.KeyStrengthHint -eq 'Weak') {
+        $minBits = if ([string]$cert.ObjectType -eq 'SymmetricKey') { 128 } else { 2048 }
+        Add-Finding -Severity Warning -Category 'Encryption' -Item 'Weak key length' `
+            -CheckId 'ENC-02' -CisRefs 'CIS §7' `
+            -Detail ("{0} '{1}' key_length={2} algorithm={3} (minimum recommended {4})." -f `
+                $cert.ObjectType, $cert.ObjectName, $cert.KeyLength, $cert.AlgorithmDesc, $minBits) `
+            -Why 'Warning because short keys weaken at-rest encryption relative to modern baseline expectations (AES-128+ / RSA-2048+).' `
+            -Recommendation 'Re-create keys with strong algorithms and lengths; prefer OAEP for RSA where supported (SQL 2025 / dbcompat 170).' `
             -FurtherReading $Doc.Certificates -EvidenceSection 'Certificates' `
             -AffectedObjects @($certLabel)
     }
@@ -753,6 +959,7 @@ if ($linked.Count -gt 0) {
                     "{0} [local={1}; remote={2}]" -f $_.LinkedServerName, $local, $remote
                 }))
         Add-Finding -Severity Warning -Category 'Network' -Item 'Linked server RPC Out enabled' `
+            -CheckId 'NET-01' -CisRefs 'CIS §2 / network' `
             -Detail ("Linked server mapping(s) with RPC Out enabled: {0}" -f $rpcOut.Count) `
             -Why 'Warning because RPC Out allows remote procedure execution through the linked server and can become a lateral-movement path.' `
             -Recommendation 'Disable RPC Out unless required; use constrained remote credentials.' `
@@ -762,6 +969,7 @@ if ($linked.Count -gt 0) {
     else {
         $lsNames = @(Join-Affected ($linked | Select-Object -ExpandProperty LinkedServerName -Unique))
         Add-Finding -Severity Info -Category 'Network' -Item 'Linked servers present' `
+            -CheckId 'NET-02' -CisRefs 'CIS §2 / network' `
             -Detail ("{0} linked server mapping row(s) found." -f $linked.Count) `
             -Why 'Info to inventory connected remote sources even when RPC Out is off.' `
             -Recommendation 'Review providers, remote logins, and data access flags.' `
@@ -774,6 +982,7 @@ $orphans = @($Sections['Orphaned Users'])
 if ($orphans.Count -gt 0) {
     $orphanNames = @(Join-Affected ($orphans | ForEach-Object { "{0} @ {1}" -f $_.UserName, $_.DatabaseName }))
     Add-Finding -Severity Warning -Category 'Access Control' -Item 'Orphaned database users' `
+        -CheckId 'AC-01' -CisRefs 'CIS §3' `
         -Detail ("{0} orphaned user(s) across assessed databases." -f $orphans.Count) `
         -Why 'Warning because orphaned users indicate broken SID mappings; they create confusion during restores and can hide stale access intent.' `
         -Recommendation 'Remap with ALTER USER ... WITH LOGIN, or drop unused orphaned users.' `
@@ -785,6 +994,7 @@ $guestEnabled = @($Sections['Database Principals'] | Where-Object { $_.Principal
 foreach ($g in $guestEnabled) {
     if ($g.DatabaseName -notin @('master', 'tempdb', 'msdb')) {
         Add-Finding -Severity Warning -Category 'Access Control' -Item 'guest CONNECT enabled' `
+            -CheckId 'AC-02' -CisRefs 'CIS §3' `
             -Detail ("guest has CONNECT in database '{0}'." -f $g.DatabaseName) `
             -Why 'Warning because an enabled guest user lets any login with database visibility connect without an explicit user mapping.' `
             -Recommendation 'REVOKE CONNECT FROM guest in user databases.' `
@@ -793,13 +1003,42 @@ foreach ($g in $guestEnabled) {
     }
 }
 
+$publicGrants = @($Sections['Public Permissions'])
+if ($publicGrants.Count -gt 0) {
+    $pubNames = @(Join-Affected ($publicGrants | ForEach-Object {
+                "{0}: {1} on {2}" -f $_.DatabaseName, $_.PermissionName, $_.SecurableName
+            }))
+    Add-Finding -Severity Warning -Category 'Access Control' -Item 'public role grants on user securables' `
+        -CheckId 'AC-03' -CisRefs 'CIS §3' `
+        -Detail ("{0} non-default public permission(s) on user securables." -f $publicGrants.Count) `
+        -Why 'Warning because grants to public widen access to every database principal and often bypass intentional authorization.' `
+        -Recommendation 'Revoke unnecessary public grants; grant explicitly to application roles/users instead.' `
+        -FurtherReading $Doc.Principals -EvidenceSection 'Public Permissions' `
+        -AffectedObjects $pubNames
+}
+
+$dbOwners = @($Sections['Database Role Members'] | Where-Object {
+        $_.RoleName -eq 'db_owner' -and $_.MemberName -notin @('dbo', 'INFORMATION_SCHEMA', 'sys')
+    })
+if ($dbOwners.Count -gt 0) {
+    $dboNames = @(Join-Affected ($dbOwners | ForEach-Object { "{0} @ {1}" -f $_.MemberName, $_.DatabaseName }))
+    Add-Finding -Severity Warning -Category 'Privileges' -Item 'Non-dbo db_owner members' `
+        -CheckId 'PRIV-04' -CisRefs 'CIS §3 / least privilege' `
+        -Detail ("{0} non-dbo principal(s) in db_owner." -f $dbOwners.Count) `
+        -Why 'Warning because application/ETL accounts in db_owner exceed least privilege and increase blast radius after credential theft.' `
+        -Recommendation 'Remove standing db_owner from apps; use narrower roles (db_datareader/writer, custom) and separate backup/audit identities.' `
+        -FurtherReading $Doc.ServerRoles -EvidenceSection 'Database Role Members' `
+        -AffectedObjects $dboNames
+}
+
 $auditRows = @($Sections['Audit Configuration'])
 $serverAudits = @($auditRows | Where-Object { $_.AuditObjectType -eq 'ServerAudit' })
 if ($serverAudits.Count -eq 0) {
     Add-Finding -Severity Warning -Category 'Auditing' -Item 'No SQL Server Audit configured' `
+        -CheckId 'AUD-02' -CisRefs 'CIS §5' `
         -Detail 'No rows returned for sys.server_audits (or collector lacked permission).' `
         -Why 'Warning because without SQL Audit (or equivalent), privilege changes and sensitive access may go undetected.' `
-        -Recommendation 'Configure SQL Server Audit for logins, permission changes, and sensitive access.' `
+        -Recommendation 'Configure SQL Server Audit for failed and successful logins, permission changes, and sensitive access; ship logs off-host.' `
         -FurtherReading $Doc.Audit -EvidenceSection 'Audit Configuration'
 }
 else {
@@ -807,6 +1046,7 @@ else {
     if ($disabledAudits.Count -gt 0 -and $disabledAudits.Count -eq $serverAudits.Count) {
         $auditNames = @(Join-Affected ($serverAudits | ForEach-Object { [string]$_.AuditName }))
         Add-Finding -Severity Warning -Category 'Auditing' -Item 'SQL Server Audit present but disabled' `
+            -CheckId 'AUD-02' -CisRefs 'CIS §5' `
             -Detail ("{0} server audit object(s) found; none enabled." -f $serverAudits.Count) `
             -Why 'Warning because audit objects that exist but are disabled provide no detection value.' `
             -Recommendation 'Enable at least one server audit and matching audit specification.' `
@@ -817,10 +1057,39 @@ else {
 $c2 = @($auditRows | Where-Object { $_.AuditObjectType -eq 'C2AuditMode' -and (Test-FlagOn $_.IsEnabled) } | Select-Object -First 1)
 if ($null -ne $c2) {
     Add-Finding -Severity Info -Category 'Auditing' -Item 'C2 audit mode enabled' `
+        -CheckId 'AUD-03' -CisRefs 'CIS §5' `
         -Detail 'c2 audit mode is enabled (legacy, high overhead).' `
         -Why 'Info because C2 is legacy and expensive; modern deployments should prefer SQL Server Audit / Extended Events.' `
         -Recommendation 'Prefer SQL Server Audit / Extended Events over C2 audit mode.' `
         -FurtherReading $Doc.Audit -EvidenceSection 'Audit Configuration'
+}
+
+foreach ($la in @($Sections['Login Audit and Error Logs'])) {
+    if ([string]$la.SettingType -eq 'LoginAuditLevel') {
+        $level = 0
+        if (Test-HasValue $la.SettingValue) { $level = [int]$la.SettingValue }
+        if ($level -ne 3) {
+            $sev = if ($level -eq 0) { 'Warning' } else { 'Info' }
+            Add-Finding -Severity $sev -Category 'Auditing' -Item 'Login auditing not capturing both outcomes' `
+                -CheckId 'AUD-04' -CisRefs 'CIS §5' `
+                -Detail ("Login AuditLevel={0} ({1})." -f $level, $la.SettingDesc) `
+                -Why ("{0} because CIS/research guidance expects both failed and successful logins for detection and forensics." -f $sev) `
+                -Recommendation 'Set login auditing to Both failed and successful logins (AuditLevel=3).' `
+                -FurtherReading $Doc.LoginAudit -EvidenceSection 'Login Audit and Error Logs'
+        }
+    }
+    elseif ([string]$la.SettingType -eq 'NumErrorLogs') {
+        $num = 0
+        if (Test-HasValue $la.SettingValue) { $num = [int]$la.SettingValue }
+        if ($num -lt 12) {
+            Add-Finding -Severity Warning -Category 'Auditing' -Item 'Error log retention below 12' `
+                -CheckId 'AUD-05' -CisRefs 'CIS §5' `
+                -Detail ("NumErrorLogs={0} (CIS expects >= 12)." -f $num) `
+                -Why 'Warning because short error-log retention reduces forensic window for security incidents.' `
+                -Recommendation 'Configure at least 12 error log files and cycle regularly.' `
+                -FurtherReading $Doc.ErrorLogs -EvidenceSection 'Login Audit and Error Logs'
+        }
+    }
 }
 
 $externalJobs = @($Sections['Agent Jobs'] | Where-Object { Test-FlagOn $_.IsExternalStep })
@@ -829,6 +1098,7 @@ if ($externalJobs.Count -gt 0) {
                 "Job:$($_.JobName) | Owner:$($_.OwnerLogin) | Step:$($_.StepName) ($($_.Subsystem))"
             }))
     Add-Finding -Severity Warning -Category 'Agent' -Item 'External Agent job steps' `
+        -CheckId 'AGT-01' -CisRefs 'CIS §2 / Agent' `
         -Detail ("{0} CmdExec/PowerShell/ActiveScripting step(s) found." -f $externalJobs.Count) `
         -Why 'Warning because external job steps run outside the engine (shell/PowerShell) and inherit the job owner/proxy identity.' `
         -Recommendation 'Review job owners, proxy accounts, and command content; avoid sysadmin-owned CmdExec where possible.' `
@@ -842,6 +1112,7 @@ if ($sysadminJobs.Count -gt 0) {
                 "{0} (owner={1})" -f $_.JobName, $_.OwnerLogin
             } | Select-Object -Unique))
     Add-Finding -Severity Info -Category 'Agent' -Item 'Jobs owned by sysadmin' `
+        -CheckId 'AGT-02' -CisRefs 'CIS §2 / Agent' `
         -Detail ("{0} job(s) owned by a sysadmin principal." -f $sysadminJobs.Count) `
         -Why 'Info because sysadmin-owned jobs are common, but they broaden blast radius if a job step is compromised.' `
         -Recommendation 'Prefer least-privilege job owners with proxies for elevated steps.' `
@@ -853,22 +1124,595 @@ foreach ($ep in @($Sections['Endpoints'])) {
     if ($ep.EndpointType -match 'DATABASE_MIRRORING|Service_Broker|SERVICE_BROKER' -or $ep.EndpointType -eq 'DATABASE_MIRRORING') {
         if ([string]$ep.EncryptionState -eq 'Disabled') {
             Add-Finding -Severity Warning -Category 'TLS / Endpoints' -Item 'Endpoint encryption disabled' `
+                -CheckId 'TLS-01' -CisRefs 'CIS §7' `
                 -Detail ("Endpoint '{0}' ({1}) has encryption disabled." -f $ep.EndpointName, $ep.EndpointType) `
                 -Why 'Warning because unencrypted database-mirroring / Service Broker traffic can expose credentials and data in transit.' `
-                -Recommendation 'Enable encryption on mirroring / Service Broker / AG endpoints.' `
+                -Recommendation 'Enable encryption on mirroring / Service Broker / AG endpoints; prefer TLS 1.2+ / TDS 8.0 Strict where supported.' `
                 -FurtherReading $Doc.Endpoints -EvidenceSection 'Endpoints' `
                 -AffectedObjects @([string]$ep.EndpointName)
         }
     }
 }
 
-# Security score: start 100, subtract by severity
+$recentBackups = @($Sections['Backup Encryption'] | Where-Object { [string]$_.BackupTypeCode -in @('D', 'I', 'L') })
+$unencryptedBackups = @($recentBackups | Where-Object { -not (Test-FlagOn $_.IsEncrypted) })
+if ($recentBackups.Count -eq 0) {
+    Add-Finding -Severity Warning -Category 'Backup / Recovery' -Item 'No recent full/diff/log backups found' `
+        -CheckId 'BK-01' -CisRefs 'CIS §7 / ransomware resilience' `
+        -Detail 'No full/differential/log backup rows in msdb for the last 30 days (or collector lacked permission).' `
+        -Why 'Warning because absence of recent backup history is a recovery-risk signal, not a Pass for encryption controls.' `
+        -Recommendation 'Confirm backup jobs are running, history is retained in msdb, and backups are encrypted to protected targets.' `
+        -FurtherReading $Doc.BackupEncrypt -EvidenceSection 'Backup Encryption'
+}
+elseif ($unencryptedBackups.Count -gt 0) {
+    $bkNames = @(Join-Affected ($unencryptedBackups | ForEach-Object {
+                "{0} ({1} @ {2})" -f $_.DatabaseName, $_.BackupType, $_.BackupFinishDate
+            }))
+    Add-Finding -Severity Warning -Category 'Backup / Recovery' -Item 'Unencrypted recent backups' `
+        -CheckId 'BK-01' -CisRefs 'CIS §7 / ransomware resilience' `
+        -Detail ("{0} full/diff/log backup(s) in the last 30 days without encryption." -f $unencryptedBackups.Count) `
+        -Why 'Warning because unencrypted backups are a common ransomware/theft target and bypass TDE when restored elsewhere.' `
+        -Recommendation 'Enable backup encryption; store copies on immutable/WORM targets with a separate backup admin identity.' `
+        -FurtherReading $Doc.BackupEncrypt -EvidenceSection 'Backup Encryption' `
+        -AffectedObjects $bkNames
+}
+$urlBackups = @($Sections['Backup Encryption'] | Where-Object { Test-FlagOn $_.IsUrlBackup })
+if ($urlBackups.Count -gt 0) {
+    $urlNames = @(Join-Affected ($urlBackups | ForEach-Object { [string]$_.PhysicalDeviceName }))
+    Add-Finding -Severity Info -Category 'Backup / Recovery' -Item 'URL / cloud backups present' `
+        -CheckId 'BK-02' -CisRefs 'SQL 2025 immutable backup patterns' `
+        -Detail ("{0} backup(s) target HTTP(S)/URL devices." -f $urlBackups.Count) `
+        -Why 'Info to highlight cloud backup paths that should use managed identity and immutable storage where available.' `
+        -Recommendation 'Prefer managed identity for BACKUP TO URL; enable immutable Azure storage / object lock; prove restore in a clean room.' `
+        -FurtherReading $Doc.BackupEncrypt -EvidenceSection 'Backup Encryption' `
+        -AffectedObjects $urlNames
+}
+
+$aeKeys = @($Sections['Always Encrypted'])
+if ($aeKeys.Count -eq 0 -and @($TargetDatabases).Count -gt 0) {
+    Add-Finding -Severity Info -Category 'Encryption' -Item 'No Always Encrypted keys inventoried' `
+        -CheckId 'ENC-03' -CisRefs 'CIS §7 / selective AE' `
+        -Detail 'No column master/encryption keys found in assessed databases.' `
+        -Why 'Info because Always Encrypted is selective: absence is fine unless crown-jewel columns require client-side encryption.' `
+        -Recommendation 'For highly sensitive columns, evaluate Always Encrypted (enclaves where needed) alongside TDE/DDM/RLS.' `
+        -FurtherReading $Doc.AlwaysEnc -EvidenceSection 'Always Encrypted'
+}
+elseif ($aeKeys.Count -gt 0) {
+    $aeNames = @(Join-Affected ($aeKeys | ForEach-Object { "{0}:{1} @ {2}" -f $_.KeyType, $_.KeyName, $_.DatabaseName }))
+    Add-Finding -Severity Info -Category 'Encryption' -Item 'Always Encrypted keys present' `
+        -CheckId 'ENC-03' -CisRefs 'CIS §7' `
+        -Detail ("{0} Always Encrypted key object(s) inventoried." -f $aeKeys.Count) `
+        -Why 'Info to document column-encryption key material for crown-jewel data protection reviews.' `
+        -Recommendation 'Confirm key store providers, rotation, and that applications use AE correctly.' `
+        -FurtherReading $Doc.AlwaysEnc -EvidenceSection 'Always Encrypted' `
+        -AffectedObjects $aeNames
+}
+
+$dataProtection = @($Sections['Data Protection'])
+if ($dataProtection.Count -eq 0 -and @($TargetDatabases).Count -gt 0) {
+    Add-Finding -Severity Info -Category 'Data Protection' -Item 'No RLS/DDM/ledger objects found' `
+        -CheckId 'DP-01' -CisRefs 'CIS §6/§7 complementary' `
+        -Detail 'No row-level security policies, masked columns, or ledger tables were returned for assessed databases.' `
+        -Why 'Info because these controls are complementary; absence may be acceptable depending on data sensitivity and app design.' `
+        -Recommendation 'Consider RLS/DDM for multi-tenant or sensitive columns; ledger where integrity of history matters (e.g. AI chat/feedback).' `
+        -FurtherReading $Doc.Rls -EvidenceSection 'Data Protection'
+}
+else {
+    $rls = @($dataProtection | Where-Object { $_.ControlType -eq 'RowLevelSecurity' -and -not (Test-FlagOn $_.IsEnabled) })
+    if ($rls.Count -gt 0) {
+        $rlsNames = @(Join-Affected ($rls | ForEach-Object { "{0}.{1} @ {2}" -f $_.SchemaName, $_.ObjectName, $_.DatabaseName }))
+        Add-Finding -Severity Warning -Category 'Data Protection' -Item 'RLS policy disabled' `
+            -CheckId 'DP-02' -CisRefs 'CIS §6 complementary' `
+            -Detail ("{0} security policy object(s) exist but are disabled." -f $rls.Count) `
+            -Why 'Warning because disabled RLS policies provide no tenant/row authorization boundary.' `
+            -Recommendation 'Enable required policies or remove unused ones.' `
+            -FurtherReading $Doc.Rls -EvidenceSection 'Data Protection' `
+            -AffectedObjects $rlsNames
+    }
+    $dpSummary = @($dataProtection | Group-Object ControlType | ForEach-Object { "{0}={1}" -f $_.Name, $_.Count }) -join '; '
+    if ($dataProtection.Count -gt 0) {
+        Add-Finding -Severity Info -Category 'Data Protection' -Item 'Data-centric controls inventoried' `
+            -CheckId 'DP-01' -CisRefs 'CIS §6/§7 complementary' `
+            -Detail $dpSummary `
+            -Why 'Info to inventory RLS/DDM/ledger posture for authorization and integrity reviews.' `
+            -Recommendation 'Keep controls aligned with tenant boundaries and sensitive-column policy.' `
+            -FurtherReading $Doc.Rls -EvidenceSection 'Data Protection'
+    }
+}
+
+$aiRest = @($Sections['AI REST Egress'])
+$restPerms = @($aiRest | Where-Object { $_.ObjectType -in @('RestEndpointPermission', 'ServerExternalEndpoint') })
+if ($restPerms.Count -gt 0) {
+    $restNames = @(Join-Affected ($restPerms | ForEach-Object {
+                "{0}: {1} -> {2}" -f $_.ObjectType, $_.GranteeName, $_.ObjectName
+            }))
+    Add-Finding -Severity Warning -Category 'AI / REST Egress' -Item 'REST/external endpoint execute rights' `
+        -CheckId 'AI-04' -CisRefs 'CIS 2025 §3.15' `
+        -Detail ("{0} EXECUTE / EXECUTE ANY EXTERNAL ENDPOINT grant(s) found." -f $restPerms.Count) `
+        -Why 'Warning because CIS 3.15 treats sp_invoke_external_rest_endpoint as a data-egress control that must be least-privileged.' `
+        -Recommendation 'Revoke from non-trusted principals; require EXECUTE ANY EXTERNAL ENDPOINT only for approved identities; prefer managed identity.' `
+        -FurtherReading $Doc.RestEndpoint -EvidenceSection 'AI REST Egress' `
+        -AffectedObjects $restNames
+}
+$httpModels = @($aiRest | Where-Object {
+        $_.ObjectType -eq 'ExternalModel' -and [string]$_.HardeningHint -eq 'Review'
+    })
+if ($httpModels.Count -gt 0) {
+    $modelNames = @(Join-Affected ($httpModels | ForEach-Object { "{0} ({1})" -f $_.ObjectName, $_.EndpointUri }))
+    Add-Finding -Severity Warning -Category 'AI / REST Egress' -Item 'External model endpoint not HTTPS' `
+        -CheckId 'AI-05' -CisRefs 'SQL 2025 AI egress' `
+        -Detail ("{0} external model(s) do not use https:// endpoints." -f $httpModels.Count) `
+        -Why 'Warning because non-HTTPS model endpoints expose prompts/data in transit to AI runtimes.' `
+        -Recommendation 'Use HTTPS-only model endpoints and managed identity instead of API keys.' `
+        -FurtherReading $Doc.RestEndpoint -EvidenceSection 'AI REST Egress' `
+        -AffectedObjects $modelNames
+}
+$models = @($aiRest | Where-Object { $_.ObjectType -eq 'ExternalModel' })
+if ($models.Count -gt 0 -and $httpModels.Count -eq 0) {
+    $modelOk = @(Join-Affected ($models | ForEach-Object { [string]$_.ObjectName }))
+    Add-Finding -Severity Info -Category 'AI / REST Egress' -Item 'External models registered' `
+        -CheckId 'AI-06' -CisRefs 'SQL 2025 AI' `
+        -Detail ("{0} external model object(s) registered." -f $models.Count) `
+        -Why 'Info to inventory AI model endpoints that can leave the SQL security boundary.' `
+        -Recommendation 'Least-privilege CREATE EXTERNAL MODEL; audit usage; keep prod PII out of consumer AI.' `
+        -FurtherReading $Doc.RestEndpoint -EvidenceSection 'AI REST Egress' `
+        -AffectedObjects $modelOk
+}
+
+$entraLogins = @($Sections['Logins'] | Where-Object {
+        [string]$_.LoginType -match 'EXTERNAL'
+    })
+if ($entraLogins.Count -gt 0) {
+    $entraNames = @(Join-Affected ($entraLogins | ForEach-Object { [string]$_.LoginName }))
+    Add-Finding -Severity Info -Category 'Authentication' -Item 'Entra / external identity logins present' `
+        -CheckId 'AUTH-04' -CisRefs 'CIS §3 / SQL 2025 MI' `
+        -Detail ("{0} EXTERNAL_* login(s) inventoried." -f $entraLogins.Count) `
+        -Why 'Info because Entra/managed-identity style principals are preferred over SQL passwords for inbound and outbound Azure access.' `
+        -Recommendation 'Prefer managed identity over SAS/API keys for Storage, Key Vault, AI, and backup-to-URL scenarios.' `
+        -FurtherReading $Doc.AuthMode -EvidenceSection 'Logins' `
+        -AffectedObjects $entraNames
+}
+
+# --- TCP listeners / default ports / all-interfaces binding ---
+$tcpListeners = @($Sections['TCP Listeners'])
+if ($tcpListeners.Count -eq 0) {
+    Add-Finding -Severity Info -Category 'Network' -Item 'TCP listeners not collected' `
+        -CheckId 'NET-05' -CisRefs 'CIS §2 / research network' `
+        -Detail 'dm_tcp_listener_states returned no rows (permission/version gap or non-TCP endpoint).' `
+        -Why 'Info because network exposure cannot be auto-scored without listener inventory; treat as manual verification.' `
+        -Recommendation 'Confirm VIEW SERVER STATE and review SQL ports/firewall/NSG manually.' `
+        -FurtherReading $Doc.Listeners -EvidenceSection 'TCP Listeners'
+}
+$defaultPortListeners = @($tcpListeners | Where-Object { Test-FlagOn $_.IsDefaultSqlPort })
+if ($defaultPortListeners.Count -gt 0) {
+    $portLabels = @(Join-Affected ($defaultPortListeners | ForEach-Object {
+                "{0}:{1} ({2})" -f $(if (Test-HasValue $_.IpAddress) { $_.IpAddress } else { '*' }), $_.Port, $_.StateDesc
+            }))
+    Add-Finding -Severity Warning -Category 'Network' -Item 'Default SQL port listener (1433/1434)' `
+        -CheckId 'NET-03' -CisRefs 'CIS §2 / research network' `
+        -Detail ("{0} listener(s) on default SQL ports." -f $defaultPortListeners.Count) `
+        -Why 'Warning because default ports are widely scanned; reachability denial and segmentation matter more than obscurity, but non-default ports still reduce noise.' `
+        -Recommendation 'Prefer non-default ports where operationally feasible; more importantly deny public 1433/1434 via host firewall/NSG and segment app→DB.' `
+        -FurtherReading $Doc.Listeners -EvidenceSection 'TCP Listeners' `
+        -AffectedObjects $portLabels
+}
+$allIfaceListeners = @($tcpListeners | Where-Object { Test-FlagOn $_.ListensOnAllInterfaces })
+if ($allIfaceListeners.Count -gt 0) {
+    $ifaceLabels = @(Join-Affected ($allIfaceListeners | ForEach-Object {
+                "port {0} on {1}" -f $_.Port, $(if (Test-HasValue $_.IpAddress) { $_.IpAddress } else { 'all-interfaces' })
+            }))
+    Add-Finding -Severity Warning -Category 'Network' -Item 'SQL listening on all interfaces' `
+        -CheckId 'NET-04' -CisRefs 'CIS §2 / research network' `
+        -Detail ("{0} listener(s) bind to 0.0.0.0 / :: / all interfaces." -f $allIfaceListeners.Count) `
+        -Why 'Warning because binding on all interfaces increases exposure if host firewall/NSG rules are incomplete.' `
+        -Recommendation 'Bind to private IPs where possible; enforce host firewall/NSG deny-by-default for public paths.' `
+        -FurtherReading $Doc.Listeners -EvidenceSection 'TCP Listeners' `
+        -AffectedObjects $ifaceLabels
+}
+elseif ($tcpListeners.Count -gt 0) {
+    Add-Finding -Severity Info -Category 'Network' -Item 'TCP listeners inventoried' `
+        -CheckId 'NET-05' -CisRefs 'CIS §2 / research network' `
+        -Detail ("{0} TCP listener row(s) collected from dm_tcp_listener_states." -f $tcpListeners.Count) `
+        -Why 'Info to document SQL network surface for reachability reviews.' `
+        -Recommendation 'Confirm listeners are private-only and not reachable from the public internet.' `
+        -FurtherReading $Doc.Listeners -EvidenceSection 'TCP Listeners'
+}
+
+# --- Force Encryption / HideInstance / TDS Strict (registry) ---
+$forceRows = @($Sections['Force Encryption'])
+$forceEnc = @($forceRows | Where-Object { [string]$_.ValueName -eq 'ForceEncryption' } | Select-Object -First 1)
+if ($null -ne $forceEnc) {
+    if (Test-FlagOn $forceEnc.ValueData) {
+        Add-Finding -Severity Info -Category 'TLS / Endpoints' -Item 'Force Encryption enabled' `
+            -CheckId 'TLS-02' -CisRefs 'CIS §7' `
+            -Detail 'SuperSocketNetLib ForceEncryption = 1.' `
+            -Why 'Info because forced encryption is the desired server-side posture; clients must still validate CA certs (TrustServerCertificate=False).' `
+            -Recommendation 'Keep Force Encryption on; deploy CA cert with correct SAN; prefer TLS 1.2+ / TDS 8.0 Strict where supported.' `
+            -FurtherReading $Doc.ForceEncrypt -EvidenceSection 'Force Encryption'
+    }
+    else {
+        Add-Finding -Severity Warning -Category 'TLS / Endpoints' -Item 'Force Encryption disabled' `
+            -CheckId 'TLS-02' -CisRefs 'CIS §7' `
+            -Detail 'SuperSocketNetLib ForceEncryption = 0 (or not forced).' `
+            -Why 'Warning because clients may connect without encrypting TDS traffic unless they opt in.' `
+            -Recommendation 'Enable Force Encryption; install a CA certificate; require Encrypt=True and TrustServerCertificate=False on clients.' `
+            -FurtherReading $Doc.ForceEncrypt -EvidenceSection 'Force Encryption'
+    }
+}
+elseif ($forceRows.Count -eq 0) {
+    Add-Finding -Severity Info -Category 'TLS / Endpoints' -Item 'Force Encryption not readable' `
+        -CheckId 'TLS-02' -CisRefs 'CIS §7' `
+        -Detail 'No ForceEncryption registry rows returned (permission/version gap or non-Windows host path).' `
+        -Why 'Info because encryption-in-transit must still be verified via Configuration Manager / host checks when DMV data is unavailable.' `
+        -Recommendation 'Manually confirm Force Encryption and TLS certificate in SQL Server Configuration Manager / host registry.' `
+        -FurtherReading $Doc.ForceEncrypt -EvidenceSection 'Force Encryption'
+}
+
+$forceStrict = @($forceRows | Where-Object { [string]$_.ValueName -eq 'ForceStrict' } | Select-Object -First 1)
+if ($null -ne $forceStrict -and (Test-FlagOn $forceStrict.ValueData)) {
+    Add-Finding -Severity Info -Category 'TLS / Endpoints' -Item 'Force Strict (TDS 8.0) enabled' `
+        -CheckId 'TLS-03' -CisRefs 'CIS §7 / TDS 8.0' `
+        -Detail 'ForceStrict = 1 (TLS wraps the TDS handshake).' `
+        -Why 'Info because TDS 8.0 Strict is the stronger modern protocol posture on SQL Server 2022/2025.' `
+        -Recommendation 'Keep Strict mode where all clients support TDS 8.0; validate tool/driver support on 2025.' `
+        -FurtherReading $Doc.ForceEncrypt -EvidenceSection 'Force Encryption'
+}
+elseif ($null -ne $forceStrict) {
+    Add-Finding -Severity Info -Category 'TLS / Endpoints' -Item 'Force Strict (TDS 8.0) not enabled' `
+        -CheckId 'TLS-03' -CisRefs 'CIS §7 / TDS 8.0' `
+        -Detail 'ForceStrict = 0.' `
+        -Why 'Info because Strict/TDS 8.0 is recommended to evaluate on 2022/2025 when clients are ready.' `
+        -Recommendation 'Plan TDS 8.0 Strict after confirming driver/tooling support.' `
+        -FurtherReading $Doc.ForceEncrypt -EvidenceSection 'Force Encryption'
+}
+
+$hideInstance = @($forceRows | Where-Object { [string]$_.ValueName -eq 'HideInstance' } | Select-Object -First 1)
+if ($null -ne $hideInstance -and -not (Test-FlagOn $hideInstance.ValueData)) {
+    Add-Finding -Severity Info -Category 'Network' -Item 'Instance not hidden' `
+        -CheckId 'NET-06' -CisRefs 'CIS §2' `
+        -Detail 'HideInstance = 0.' `
+        -Why 'Info because hiding the instance reduces Browser/enumeration noise in production; not a substitute for firewalling.' `
+        -Recommendation 'Hide production instances when Browser-based discovery is not required.' `
+        -FurtherReading $Doc.ForceEncrypt -EvidenceSection 'Force Encryption'
+}
+
+$tlsCert = @($forceRows | Where-Object { [string]$_.ValueName -eq 'Certificate' } | Select-Object -First 1)
+if ($null -ne $tlsCert -and -not (Test-HasValue $tlsCert.ValueData)) {
+    Add-Finding -Severity Warning -Category 'TLS / Endpoints' -Item 'No TLS certificate thumbprint configured' `
+        -CheckId 'TLS-04' -CisRefs 'CIS §7' `
+        -Detail 'SuperSocketNetLib Certificate value is empty.' `
+        -Why 'Warning because Force Encryption without a configured certificate often falls back to incomplete or self-signed setups.' `
+        -Recommendation 'Bind a CA-issued certificate with correct SAN in SQL Server network configuration.' `
+        -FurtherReading $Doc.ForceEncrypt -EvidenceSection 'Force Encryption'
+}
+
+# --- Backup operator separation / NUL device / Azure URL cues ---
+$nulBackups = @($Sections['Backup Encryption'] | Where-Object { Test-FlagOn $_.IsNulDevice })
+if ($nulBackups.Count -gt 0) {
+    $nulNames = @(Join-Affected ($nulBackups | ForEach-Object {
+                "{0} ({1})" -f $_.DatabaseName, $_.BackupFinishDate
+            }))
+    Add-Finding -Severity Warning -Category 'Backup / Recovery' -Item 'Backup to NUL device' `
+        -CheckId 'BK-03' -CisRefs 'ransomware resilience' `
+        -Detail ("{0} recent backup(s) target NUL/NULL devices." -f $nulBackups.Count) `
+        -Why 'Warning because NUL backups create a false sense of recovery readiness and are a known anti-forensic/ransomware-adjacent pattern.' `
+        -Recommendation 'Remove NUL backup jobs; ensure real encrypted backups land on protected media.' `
+        -FurtherReading $Doc.BackupEncrypt -EvidenceSection 'Backup Encryption' `
+        -AffectedObjects $nulNames
+}
+
+$azureUrlBackups = @($Sections['Backup Encryption'] | Where-Object { Test-FlagOn $_.IsAzureBlobUrl })
+if ($azureUrlBackups.Count -gt 0) {
+    $azNames = @(Join-Affected ($azureUrlBackups | ForEach-Object { [string]$_.PhysicalDeviceName }))
+    Add-Finding -Severity Info -Category 'Backup / Recovery' -Item 'Azure Blob URL backups present' `
+        -CheckId 'BK-04' -CisRefs 'SQL 2025 immutable backup patterns' `
+        -Detail ("{0} backup(s) appear to target Azure Blob/DFS URLs." -f $azureUrlBackups.Count) `
+        -Why 'Info because cloud URL backups should use managed identity and immutable/WORM storage; T-SQL cannot prove immutability alone.' `
+        -Recommendation 'Enable immutable storage / object lock; use MI for BACKUP TO URL; run retention-denial and clean-room restore drills.' `
+        -FurtherReading $Doc.BackupEncrypt -EvidenceSection 'Backup Encryption' `
+        -AffectedObjects $azNames
+}
+
+$sysadminBackupActors = @($Sections['Backup Operators'] | Where-Object {
+        $_.SourceType -eq 'RecentBackupActor' -and (Test-FlagOn $_.IsSysadmin)
+    })
+if ($sysadminBackupActors.Count -gt 0) {
+    $actorNames = @(Join-Affected ($sysadminBackupActors | ForEach-Object {
+                "{0} @ {1}" -f $_.PrincipalName, $_.DatabaseName
+            }))
+    Add-Finding -Severity Warning -Category 'Backup / Recovery' -Item 'sysadmin performing recent backups' `
+        -CheckId 'BK-05' -CisRefs 'ransomware resilience / separation of duties' `
+        -Detail ("{0} recent backup actor row(s) map to sysadmin principals." -f $sysadminBackupActors.Count) `
+        -Why 'Warning because ransomware resilience expects backup admins separated from day-to-day prod sysadmin identities.' `
+        -Recommendation 'Use a dedicated backup identity (not standing prod sysadmin); protect keys and backup targets independently.' `
+        -FurtherReading $Doc.BackupEncrypt -EvidenceSection 'Backup Operators' `
+        -AffectedObjects $actorNames
+}
+
+$dbBackupOps = @($Sections['Database Role Members'] | Where-Object {
+        $_.RoleName -eq 'db_backupoperator' -and $_.MemberName -notin @('dbo')
+    })
+$sysadminDbBackupOps = @($dbBackupOps | Where-Object {
+        $member = [string]$_.MemberName
+        @($Sections['Logins'] | Where-Object { [string]$_.LoginName -eq $member -and (Test-FlagOn $_.IsSysadmin) }).Count -gt 0
+    })
+if ($sysadminDbBackupOps.Count -gt 0) {
+    $dboBackupNames = @(Join-Affected ($sysadminDbBackupOps | ForEach-Object {
+                "{0} @ {1}" -f $_.MemberName, $_.DatabaseName
+            }))
+    Add-Finding -Severity Info -Category 'Backup / Recovery' -Item 'sysadmin also in db_backupoperator' `
+        -CheckId 'BK-06' -CisRefs 'separation of duties' `
+        -Detail ("{0} db_backupoperator member(s) are also sysadmin." -f $sysadminDbBackupOps.Count) `
+        -Why 'Info because overlapping backup and sysadmin roles weaken separation-of-duties for recovery controls.' `
+        -Recommendation 'Prefer dedicated backup operators without standing sysadmin.' `
+        -FurtherReading $Doc.BackupEncrypt -EvidenceSection 'Database Role Members' `
+        -AffectedObjects $dboBackupNames
+}
+
+# --- Process-control checklist (not fully auto-provable from T-SQL) ---
+$processChecks = @(
+    @{
+        CheckId = 'PROC-01'; CisRefs = 'Research identity / PAM'
+        Item    = 'MFA for privileged SQL admin access'
+        Detail  = 'Phishing-resistant MFA via IdP/PAM cannot be proven from SQL catalog alone.'
+        Rec     = 'Enforce MFA on Windows/Entra admin paths; eliminate shared DBA/sa usage.'
+    }
+    @{
+        CheckId = 'PROC-02'; CisRefs = 'Research identity / JIT'
+        Item    = 'JIT / time-boxed vendor access'
+        Detail  = 'Just-in-time elevation and time-boxed vendor access are process/IdP controls.'
+        Rec     = 'Issue named, time-boxed access through PAM; revoke standing vendor sysadmin.'
+    }
+    @{
+        CheckId = 'PROC-03'; CisRefs = 'Research network'
+        Item    = 'No public 1433/1434 reachability'
+        Detail  = 'Listener inventory is collected, but public internet reachability requires firewall/NSG/external probe validation.'
+        Rec     = 'Deny public 1433/1434; segment app→DB; prove with external reachability tests.'
+    }
+    @{
+        CheckId = 'PROC-04'; CisRefs = 'ransomware resilience'
+        Item    = 'Immutable / WORM backup retention'
+        Detail  = 'URL/Azure backup targets may be present, but immutability/object-lock is not visible from msdb alone.'
+        Rec     = 'Enable immutable storage; run a retention-denial test with a separate backup admin identity.'
+    }
+    @{
+        CheckId = 'PROC-05'; CisRefs = 'ransomware resilience'
+        Item    = 'Clean-room restore + CHECKDB drill'
+        Detail  = 'Replicas/AGs are not DR by themselves; restore proof must be evidenced operationally.'
+        Rec     = 'Schedule clean-room restore, CHECKDB, and business reconciliation drills; keep evidence.'
+    }
+    @{
+        CheckId = 'PROC-06'; CisRefs = 'CIS §5 / monitoring'
+        Item    = 'Off-host audit forwarder heartbeat'
+        Detail  = 'SQL Audit objects can be inventoried, but off-host shipping and forwarder health need SIEM/ops proof.'
+        Rec     = 'Ship audits off-host; alert on forwarder heartbeat gaps and high-signal events (grants, export spikes, retention changes).'
+    }
+    @{
+        CheckId = 'PROC-07'; CisRefs = 'CIS §1 / Arc'
+        Item    = 'Patch currency beyond engine CU string'
+        Detail  = 'Product version is inventoried; drivers, backup agents, admin tools, and Arc auto-patching need estate process checks.'
+        Rec     = 'Track CU/GDR plus agent/driver currency; use Arc automated patching where in scope.'
+    }
+    @{
+        CheckId = 'PROC-08'; CisRefs = 'SQL 2025 AI policy'
+        Item    = 'No prod PII to consumer AI'
+        Detail  = 'AI/REST surface can be gated in-engine; data-classification policy for prompts remains organizational.'
+        Rec     = 'Policy: no prod PII/secrets in consumer AI; use masked/synthetic data for AI-assisted dev; human approval for bulk export/grants.'
+    }
+)
+$Sections['Process Controls'] = @(
+    $processChecks | ForEach-Object {
+        [PSCustomObject]@{
+            CheckId         = $_.CheckId
+            Control         = $_.Item
+            CisRefs         = $_.CisRefs
+            Status          = 'ManualValidationRequired'
+            ValidationHint  = $_.Detail
+            Recommendation  = $_.Rec
+        }
+    }
+)
+foreach ($pc in $processChecks) {
+    Add-Finding -Severity Info -Category 'Process Controls' -Item $pc.Item `
+        -CheckId $pc.CheckId -CisRefs $pc.CisRefs `
+        -Detail $pc.Detail `
+        -Why 'Info because this control is part of the research/CIS operational stack but cannot be fully auto-scored from T-SQL evidence.' `
+        -Recommendation $pc.Rec `
+        -EvidenceSection 'Process Controls'
+}
+
+# --- CIS baseline Pass/Fail/Warn/NA ---
+function Set-CisFromEvidence {
+    param(
+        [string]$CheckId,
+        [string]$Title,
+        [string]$CisRefs,
+        [string]$EvidenceSection,
+        [ValidateSet('Pass', 'Fail', 'Warn', 'NA')]$Status,
+        [string]$Detail
+    )
+    Add-CisResult -CheckId $CheckId -Title $Title -CisRefs $CisRefs `
+        -Status $Status -Detail $Detail -EvidenceSection $EvidenceSection
+}
+
+function Get-CisStatusFromFindings {
+    param([Parameter(Mandatory)][string]$CheckId)
+    $hits = @($CriticalIssues + $WarningIssues + $InformationItems | Where-Object { [string]$_.CheckId -eq $CheckId })
+    if ($hits.Count -eq 0) { return $null }
+    if (@($hits | Where-Object { $_.Severity -eq 'Critical' }).Count -gt 0) { return 'Fail' }
+    if (@($hits | Where-Object { $_.Severity -eq 'Warning' }).Count -gt 0) { return 'Fail' }
+    # Info-only findings are confirmatory inventory / positive posture notes.
+    return 'Pass'
+}
+
+# Surface-area style: Pass when config present and disabled (or enabled for default trace)
+$saExpectations = @(
+    @{ CheckId = 'SA-01'; Title = 'xp_cmdshell disabled'; Name = 'xp_cmdshell'; Cis = 'CIS §2'; WantOff = $true }
+    @{ CheckId = 'SA-02'; Title = 'OLE Automation disabled'; Name = 'Ole Automation Procedures'; Cis = 'CIS §2'; WantOff = $true }
+    @{ CheckId = 'SA-03'; Title = 'Ad Hoc Distributed Queries disabled'; Name = 'Ad Hoc Distributed Queries'; Cis = 'CIS §2'; WantOff = $true }
+    @{ CheckId = 'SA-04'; Title = 'CLR disabled (or justified)'; Name = 'clr enabled'; Cis = 'CIS §2'; WantOff = $true }
+    @{ CheckId = 'SA-06'; Title = 'Cross DB ownership chaining disabled'; Name = 'cross db ownership chaining'; Cis = 'CIS §2'; WantOff = $true }
+    @{ CheckId = 'SA-07'; Title = 'Remote access disabled'; Name = 'remote access'; Cis = 'CIS §2'; WantOff = $true }
+    @{ CheckId = 'SA-09'; Title = 'External scripts disabled'; Name = 'external scripts enabled'; Cis = 'CIS §2'; WantOff = $true }
+    @{ CheckId = 'SA-10'; Title = 'Scan for startup procs disabled'; Name = 'scan for startup procs'; Cis = 'CIS §2'; WantOff = $true }
+    @{ CheckId = 'AUD-01'; Title = 'Default trace enabled'; Name = 'default trace enabled'; Cis = 'CIS §5'; WantOff = $false }
+    @{ CheckId = 'AI-01'; Title = 'External REST endpoint disabled'; Name = 'external rest endpoint enabled'; Cis = 'CIS 2025 §2/§3.15'; WantOff = $true }
+    @{ CheckId = 'AI-02'; Title = 'External AI runtimes disabled'; Name = 'external AI runtimes enabled'; Cis = 'CIS 2025 AI'; WantOff = $true }
+)
+foreach ($exp in $saExpectations) {
+    $val = Get-SurfaceConfigValue -Name $exp.Name
+    if ($null -eq $val) {
+        Set-CisFromEvidence -CheckId $exp.CheckId -Title $exp.Title -CisRefs $exp.Cis `
+            -EvidenceSection 'Surface Area' -Status 'NA' `
+            -Detail ("Configuration '{0}' not returned (version/edition may not expose it)." -f $exp.Name)
+        continue
+    }
+    $isOn = Test-FlagOn $val
+    $pass = if ($exp.WantOff) { -not $isOn } else { $isOn }
+    Set-CisFromEvidence -CheckId $exp.CheckId -Title $exp.Title -CisRefs $exp.Cis `
+        -EvidenceSection 'Surface Area' -Status $(if ($pass) { 'Pass' } else { 'Fail' }) `
+        -Detail ("{0} value_in_use={1}" -f $exp.Name, $val)
+}
+
+# clr strict: Pass if CLR off OR strict on
+$clrOn = Get-SurfaceConfigValue -Name 'clr enabled'
+$clrStrict = Get-SurfaceConfigValue -Name 'clr strict security'
+if ($null -eq $clrStrict) {
+    Set-CisFromEvidence -CheckId 'SA-05' -Title 'CLR strict security enabled when CLR used' -CisRefs 'CIS §2' `
+        -EvidenceSection 'Surface Area' -Status 'NA' -Detail 'clr strict security not returned.'
+}
+elseif (-not (Test-FlagOn $clrOn) -or (Test-FlagOn $clrStrict)) {
+    Set-CisFromEvidence -CheckId 'SA-05' -Title 'CLR strict security enabled when CLR used' -CisRefs 'CIS §2' `
+        -EvidenceSection 'Surface Area' -Status 'Pass' -Detail ("clr enabled={0}; clr strict security={1}" -f $clrOn, $clrStrict)
+}
+else {
+    Set-CisFromEvidence -CheckId 'SA-05' -Title 'CLR strict security enabled when CLR used' -CisRefs 'CIS §2' `
+        -EvidenceSection 'Surface Area' -Status 'Fail' -Detail 'CLR enabled with clr strict security off.'
+}
+
+# Force Encryption / TLS certificate from registry evidence (prefer NA over false Pass)
+if ($null -eq $forceEnc) {
+    Set-CisFromEvidence -CheckId 'TLS-02' -Title 'Force Encryption enabled' -CisRefs 'CIS §7' `
+        -EvidenceSection 'Force Encryption' -Status 'NA' `
+        -Detail 'ForceEncryption registry value not available to the assessment login/host.'
+}
+elseif (Test-FlagOn $forceEnc.ValueData) {
+    Set-CisFromEvidence -CheckId 'TLS-02' -Title 'Force Encryption enabled' -CisRefs 'CIS §7' `
+        -EvidenceSection 'Force Encryption' -Status 'Pass' -Detail 'ForceEncryption = 1'
+}
+else {
+    Set-CisFromEvidence -CheckId 'TLS-02' -Title 'Force Encryption enabled' -CisRefs 'CIS §7' `
+        -EvidenceSection 'Force Encryption' -Status 'Fail' -Detail 'ForceEncryption = 0'
+}
+
+if ($null -eq $tlsCert) {
+    Set-CisFromEvidence -CheckId 'TLS-04' -Title 'TLS certificate configured' -CisRefs 'CIS §7' `
+        -EvidenceSection 'Force Encryption' -Status 'NA' `
+        -Detail 'Certificate registry value not returned.'
+}
+elseif (Test-HasValue $tlsCert.ValueData) {
+    Set-CisFromEvidence -CheckId 'TLS-04' -Title 'TLS certificate configured' -CisRefs 'CIS §7' `
+        -EvidenceSection 'Force Encryption' -Status 'Pass' -Detail 'Certificate thumbprint/value present.'
+}
+else {
+    Set-CisFromEvidence -CheckId 'TLS-04' -Title 'TLS certificate configured' -CisRefs 'CIS §7' `
+        -EvidenceSection 'Force Encryption' -Status 'Fail' -Detail 'Certificate value empty.'
+}
+
+$loginAuditRows = @($Sections['Login Audit and Error Logs'])
+if ($loginAuditRows.Count -eq 0) {
+    Set-CisFromEvidence -CheckId 'AUD-04' -Title 'Login auditing captures failed and successful' -CisRefs 'CIS §5' `
+        -EvidenceSection 'Login Audit and Error Logs' -Status 'NA' -Detail 'Login audit registry rows not returned.'
+    Set-CisFromEvidence -CheckId 'AUD-05' -Title 'Error log retention >= 12' -CisRefs 'CIS §5' `
+        -EvidenceSection 'Login Audit and Error Logs' -Status 'NA' -Detail 'NumErrorLogs registry rows not returned.'
+}
+
+if ($tcpListeners.Count -eq 0) {
+    Set-CisFromEvidence -CheckId 'NET-03' -Title 'Avoid default 1433/1434 exposure' -CisRefs 'CIS §2' `
+        -EvidenceSection 'TCP Listeners' -Status 'NA' -Detail 'Listener inventory unavailable; do not treat as Pass.'
+    Set-CisFromEvidence -CheckId 'NET-04' -Title 'Avoid all-interfaces SQL binds' -CisRefs 'CIS §2' `
+        -EvidenceSection 'TCP Listeners' -Status 'NA' -Detail 'Listener inventory unavailable; do not treat as Pass.'
+}
+
+if ($recentBackups.Count -eq 0) {
+    # BK-01 finding already Warning; ensure CIS is Fail not false Pass
+    $existingBk = @($CisResults | Where-Object { $_.CheckId -eq 'BK-01' })
+    if ($existingBk.Count -eq 0) {
+        Set-CisFromEvidence -CheckId 'BK-01' -Title 'Recent backups encrypted' -CisRefs 'CIS §7' `
+            -EvidenceSection 'Backup Encryption' -Status 'Fail' `
+            -Detail 'No recent backup history to prove encryption posture.'
+    }
+}
+
+# Finding-driven CIS rows (auth, priv, audit, tls, backup, ai perms, etc.)
+$findingDriven = @(
+    @{ CheckId = 'AUTH-01'; Title = 'Prefer Windows/Entra authentication'; Cis = 'CIS §3'; Section = 'Instance Info'; PassIfNoFail = $true }
+    @{ CheckId = 'AUTH-02'; Title = 'No BUILTIN Administrators SQL login'; Cis = 'CIS §3'; Section = 'Logins'; PassIfNoFail = $true }
+    @{ CheckId = 'AUTH-03'; Title = 'sa login disabled'; Cis = 'CIS §2/§3'; Section = 'Logins'; PassIfNoFail = $true }
+    @{ CheckId = 'PWD-01'; Title = 'SQL logins enforce CHECK_POLICY'; Cis = 'CIS §4'; Section = 'Logins'; PassIfNoFail = $true }
+    @{ CheckId = 'PWD-02'; Title = 'SQL logins enforce CHECK_EXPIRATION'; Cis = 'CIS §4'; Section = 'Logins'; PassIfNoFail = $true }
+    @{ CheckId = 'PRIV-01'; Title = 'sysadmin membership reviewed'; Cis = 'CIS §3'; Section = 'Server Role Membership'; PassIfNoFail = $false }
+    @{ CheckId = 'PRIV-02'; Title = 'No unnecessary CONTROL SERVER'; Cis = 'CIS §3'; Section = 'Server Permissions'; PassIfNoFail = $true }
+    @{ CheckId = 'PRIV-03'; Title = 'No standing SQL sysadmin logins'; Cis = 'CIS §3'; Section = 'Logins'; PassIfNoFail = $true }
+    @{ CheckId = 'PRIV-04'; Title = 'Apps not in db_owner'; Cis = 'CIS §3'; Section = 'Database Role Members'; PassIfNoFail = $true }
+    @{ CheckId = 'AC-01'; Title = 'No orphaned users'; Cis = 'CIS §3'; Section = 'Orphaned Users'; PassIfNoFail = $true }
+    @{ CheckId = 'AC-02'; Title = 'guest CONNECT revoked in user DBs'; Cis = 'CIS §3'; Section = 'Database Principals'; PassIfNoFail = $true }
+    @{ CheckId = 'AC-03'; Title = 'public role tightened'; Cis = 'CIS §3'; Section = 'Public Permissions'; PassIfNoFail = $true }
+    @{ CheckId = 'DB-01'; Title = 'TRUSTWORTHY off'; Cis = 'CIS §2'; Section = 'Encryption and TDE'; PassIfNoFail = $true }
+    @{ CheckId = 'AUD-02'; Title = 'SQL Server Audit configured'; Cis = 'CIS §5'; Section = 'Audit Configuration'; PassIfNoFail = $true }
+    @{ CheckId = 'AUD-04'; Title = 'Login auditing captures failed and successful'; Cis = 'CIS §5'; Section = 'Login Audit and Error Logs'; PassIfNoFail = $true }
+    @{ CheckId = 'AUD-05'; Title = 'Error log retention >= 12'; Cis = 'CIS §5'; Section = 'Login Audit and Error Logs'; PassIfNoFail = $true }
+    @{ CheckId = 'TLS-CLIENT-01'; Title = 'Clients validate server certificate'; Cis = 'CIS §7'; Section = 'Instance Info'; PassIfNoFail = $true }
+    @{ CheckId = 'NET-03'; Title = 'Avoid default 1433/1434 exposure'; Cis = 'CIS §2'; Section = 'TCP Listeners'; PassIfNoFail = ($tcpListeners.Count -gt 0) }
+    @{ CheckId = 'NET-04'; Title = 'Avoid all-interfaces SQL binds'; Cis = 'CIS §2'; Section = 'TCP Listeners'; PassIfNoFail = ($tcpListeners.Count -gt 0) }
+    @{ CheckId = 'BK-01'; Title = 'Recent backups encrypted'; Cis = 'CIS §7'; Section = 'Backup Encryption'; PassIfNoFail = ($recentBackups.Count -gt 0 -and $unencryptedBackups.Count -eq 0) }
+    @{ CheckId = 'BK-03'; Title = 'No backups to NUL'; Cis = 'ransomware'; Section = 'Backup Encryption'; PassIfNoFail = $true }
+    @{ CheckId = 'BK-05'; Title = 'Backup identity separated from sysadmin'; Cis = 'ransomware'; Section = 'Backup Operators'; PassIfNoFail = $true }
+    @{ CheckId = 'AI-04'; Title = 'REST endpoint EXECUTE least privilege (CIS 3.15)'; Cis = 'CIS 2025 §3.15'; Section = 'AI REST Egress'; PassIfNoFail = $true }
+    @{ CheckId = 'CERT-01'; Title = 'No expired certificates'; Cis = 'CIS §7'; Section = 'Certificates'; PassIfNoFail = $true }
+)
+foreach ($fd in $findingDriven) {
+    $existing = @($CisResults | Where-Object { $_.CheckId -eq $fd.CheckId })
+    if ($existing.Count -gt 0) { continue }
+    $fromFindings = Get-CisStatusFromFindings -CheckId $fd.CheckId
+    if ($null -eq $fromFindings) {
+        $status = if ($fd.PassIfNoFail) { 'Pass' } else { 'Warn' }
+        $detail = if ($fd.PassIfNoFail) { 'No failing finding raised for this check.' } else { 'Review evidence; membership/inventory warrants manual confirmation.' }
+        Set-CisFromEvidence -CheckId $fd.CheckId -Title $fd.Title -CisRefs $fd.Cis `
+            -EvidenceSection $fd.Section -Status $status -Detail $detail
+    }
+    else {
+        Set-CisFromEvidence -CheckId $fd.CheckId -Title $fd.Title -CisRefs $fd.Cis `
+            -EvidenceSection $fd.Section -Status $fromFindings `
+            -Detail ("Derived from finding severity for {0}." -f $fd.CheckId)
+    }
+}
+
+# Process controls => NA (manual)
+foreach ($pc in $processChecks) {
+    Set-CisFromEvidence -CheckId $pc.CheckId -Title $pc.Item -CisRefs $pc.CisRefs `
+        -EvidenceSection 'Process Controls' -Status 'NA' -Detail $pc.Detail
+}
+
+$Sections['CIS Baseline'] = @($CisResults | Sort-Object CisRefs, CheckId)
+$cisPass = @($CisResults | Where-Object { $_.Status -eq 'Pass' }).Count
+$cisFail = @($CisResults | Where-Object { $_.Status -eq 'Fail' }).Count
+$cisWarn = @($CisResults | Where-Object { $_.Status -eq 'Warn' }).Count
+$cisNa = @($CisResults | Where-Object { $_.Status -eq 'NA' }).Count
+$cisScored = $cisPass + $cisFail + $cisWarn
+$cisPassRate = if ($cisScored -gt 0) { [Math]::Round(100.0 * $cisPass / $cisScored, 1) } else { 0 }
+
+# Security score: blend finding severity with CIS pass rate
 $score = 100
-$score -= [Math]::Min(60, $CriticalIssues.Count * 15)
-$score -= [Math]::Min(30, $WarningIssues.Count * 3)
+$score -= [Math]::Min(50, $CriticalIssues.Count * 12)
+$score -= [Math]::Min(25, $WarningIssues.Count * 2)
 $score -= [Math]::Min(10, $CollectionErrors.Count * 2)
+if ($cisScored -gt 0) {
+    $cisComponent = [Math]::Round($cisPassRate * 0.25)
+    $score = [Math]::Min(100, [int]([Math]::Round(($score * 0.75) + $cisComponent)))
+}
 if ($score -lt 0) { $score = 0 }
-$healthClass = if ($score -ge 85) { 'good' } elseif ($score -ge 65) { 'warn' } else { 'bad' }
+$healthClass = if ($score -ge 85 -and $cisFail -eq 0) { 'good' } elseif ($score -ge 65) { 'warn' } else { 'bad' }
 $healthLabel = switch ($healthClass) {
     'good' { 'Hardened / Acceptable' }
     'warn' { 'Needs Attention' }
@@ -880,10 +1724,10 @@ $categoryGroups = @($allFindings | Where-Object { $_.Severity -in @('Critical', 
         Group-Object Category | Sort-Object Count -Descending |
         ForEach-Object { [PSCustomObject]@{ Name = $_.Name; Count = $_.Count } })
 
-Write-Host ("Findings: Critical={0} Warning={1} Info={2} | Score={3}" -f `
-        $CriticalIssues.Count, $WarningIssues.Count, $InformationItems.Count, $score) -ForegroundColor Cyan
-Write-AssessmentLog -Severity INFO -Section 'Analysis' -Message ("Score={0}; Critical={1}; Warning={2}; Info={3}" -f `
-        $score, $CriticalIssues.Count, $WarningIssues.Count, $InformationItems.Count)
+Write-Host ("Findings: Critical={0} Warning={1} Info={2} | Score={3} | CIS Pass={4}% (P{5}/F{6}/W{7}/NA{8})" -f `
+        $CriticalIssues.Count, $WarningIssues.Count, $InformationItems.Count, $score, $cisPassRate, $cisPass, $cisFail, $cisWarn, $cisNa) -ForegroundColor Cyan
+Write-AssessmentLog -Severity INFO -Section 'Analysis' -Message ("Score={0}; Critical={1}; Warning={2}; Info={3}; CisPassRate={4}; CisFail={5}" -f `
+        $score, $CriticalIssues.Count, $WarningIssues.Count, $InformationItems.Count, $cisPassRate, $cisFail)
 
 #endregion
 
@@ -919,6 +1763,10 @@ function ConvertTo-FindingCardsHtml {
             $url = [string]$f.FurtherReading
             $readingHtml = "<div class='finding-block'><div class='finding-label'>Further reading</div><a class='reading-link' href='$(ConvertTo-HtmlEncoded $url)' target='_blank' rel='noopener noreferrer'>$(ConvertTo-HtmlEncoded $url)</a></div>"
         }
+        $cisHtml = ''
+        if ((Test-HasValue $f.CheckId) -or (Test-HasValue $f.CisRefs)) {
+            $cisHtml = "<div class='finding-block'><div class='finding-label'>Check / CIS</div><p>$(ConvertTo-HtmlEncoded (("[{0}] {1}" -f $f.CheckId, $f.CisRefs).Trim()))</p></div>"
+        }
         $drillHtml = ''
         if ($evidenceId) {
             $drillHtml = "<button type='button' class='drill-btn' data-target='$evidenceId'>Open evidence: $(ConvertTo-HtmlEncoded $f.EvidenceSection)</button>"
@@ -932,6 +1780,7 @@ function ConvertTo-FindingCardsHtml {
     <h3>$([System.Net.WebUtility]::HtmlEncode([string]$f.Item))</h3>
   </div>
   <p class='finding-detail'>$([System.Net.WebUtility]::HtmlEncode([string]$f.Detail))</p>
+  $cisHtml
   <div class='finding-block'><div class='finding-label'>Why this severity</div><p>$([System.Net.WebUtility]::HtmlEncode([string]$f.Why))</p></div>
   $affectedHtml
   <div class='finding-block'><div class='finding-label'>Recommendation</div><p>$([System.Net.WebUtility]::HtmlEncode([string]$f.Recommendation))</p></div>
@@ -983,6 +1832,11 @@ function Export-SecurityHtmlReport {
         <div class='score-label'>Security Score</div>
         <div class='score-status'>$healthLabel</div>
       </div>
+      <div class='score'>
+        <div class='score-value'>$cisPassRate%</div>
+        <div class='score-label'>CIS Pass Rate</div>
+        <div class='score-status'>P$cisPass / F$cisFail / W$cisWarn / NA$cisNa</div>
+      </div>
       <div class='kpis'>
         <button type='button' class='kpi active-filter' data-filter='All'><div class='num'>$($allFindings.Count)</div><div class='lbl'>All Findings</div></button>
         <button type='button' class='kpi bad' data-filter='Critical'><div class='num'>$($CriticalIssues.Count)</div><div class='lbl'>Critical</div></button>
@@ -994,9 +1848,10 @@ function Export-SecurityHtmlReport {
     <div class='severity-legend'>
       <div><strong>Critical</strong> — immediate exploit / privilege-escalation / trust-boundary breakage risk.</div>
       <div><strong>Warning</strong> — significant hardening gap that should be remediated soon.</div>
-      <div><strong>Info</strong> — inventory or confirm-expected posture; useful context, lower urgency.</div>
+      <div><strong>Info</strong> — inventory, process-control checklist, or confirm-expected posture.</div>
+      <div><strong>CIS</strong> — Pass/Fail/Warn from automated evidence; NA = manual/process control (MFA, immutable backup proof, public reachability, etc.).</div>
     </div>
-    <div class='note'>Click a KPI to filter findings on this page. Use <em>Open evidence</em> on a finding to drill into the detailed collector section. Use Export to PDF (browser print dialog → Save as PDF).</div>
+    <div class='note'>Click a KPI to filter findings on this page. Use <em>Open evidence</em> on a finding to drill into the detailed collector section. Review the CIS Baseline section for Pass/Fail coverage. Use Export to PDF (browser print dialog → Save as PDF).</div>
   </div>
 
   <div id='findings-view' class='section'>
@@ -1016,6 +1871,8 @@ function Export-SecurityHtmlReport {
 "@)
 
     $sectionMeta = @(
+        @{ Name = 'CIS Baseline'; Group = 'Compliance' },
+        @{ Name = 'Process Controls'; Group = 'Compliance' },
         @{ Name = 'Instance Info'; Group = 'Identity' },
         @{ Name = 'SQL Services'; Group = 'Identity' },
         @{ Name = 'Surface Area'; Group = 'Hardening' },
@@ -1025,12 +1882,20 @@ function Export-SecurityHtmlReport {
         @{ Name = 'Database Principals'; Group = 'Access' },
         @{ Name = 'Database Role Members'; Group = 'Access' },
         @{ Name = 'Orphaned Users'; Group = 'Access' },
+        @{ Name = 'Public Permissions'; Group = 'Access' },
         @{ Name = 'Encryption and TDE'; Group = 'Encryption' },
         @{ Name = 'Certificates'; Group = 'Encryption' },
         @{ Name = 'Always Encrypted'; Group = 'Encryption' },
+        @{ Name = 'Data Protection'; Group = 'Encryption' },
+        @{ Name = 'Force Encryption'; Group = 'Network' },
+        @{ Name = 'TCP Listeners'; Group = 'Network' },
         @{ Name = 'Endpoints'; Group = 'Network' },
         @{ Name = 'Linked Servers'; Group = 'Network' },
         @{ Name = 'Audit Configuration'; Group = 'Auditing' },
+        @{ Name = 'Login Audit and Error Logs'; Group = 'Auditing' },
+        @{ Name = 'Backup Encryption'; Group = 'Backup' },
+        @{ Name = 'Backup Operators'; Group = 'Backup' },
+        @{ Name = 'AI REST Egress'; Group = 'AI / 2025' },
         @{ Name = 'Agent Jobs'; Group = 'Agent' },
         @{ Name = 'Credentials'; Group = 'Agent' }
     )
@@ -1270,6 +2135,8 @@ $($panelHtml.ToString())
 
 function Get-SecurityExcelCategoryMap {
     @(
+        [PSCustomObject]@{ Category = 'Compliance'; Section = 'CIS Baseline'; Sheet = 'CIS-Baseline' }
+        [PSCustomObject]@{ Category = 'Compliance'; Section = 'Process Controls'; Sheet = 'CIS-Process' }
         [PSCustomObject]@{ Category = 'Identity'; Section = 'Instance Info'; Sheet = 'ID-Instance' }
         [PSCustomObject]@{ Category = 'Identity'; Section = 'SQL Services'; Sheet = 'ID-Services' }
         [PSCustomObject]@{ Category = 'Hardening'; Section = 'Surface Area'; Sheet = 'HD-Surface Area' }
@@ -1279,12 +2146,20 @@ function Get-SecurityExcelCategoryMap {
         [PSCustomObject]@{ Category = 'Access'; Section = 'Database Principals'; Sheet = 'AC-DB Principals' }
         [PSCustomObject]@{ Category = 'Access'; Section = 'Database Role Members'; Sheet = 'AC-DB Roles' }
         [PSCustomObject]@{ Category = 'Access'; Section = 'Orphaned Users'; Sheet = 'AC-Orphans' }
+        [PSCustomObject]@{ Category = 'Access'; Section = 'Public Permissions'; Sheet = 'AC-Public Perms' }
         [PSCustomObject]@{ Category = 'Encryption'; Section = 'Encryption and TDE'; Sheet = 'EN-TDE' }
         [PSCustomObject]@{ Category = 'Encryption'; Section = 'Certificates'; Sheet = 'EN-Certificates' }
         [PSCustomObject]@{ Category = 'Encryption'; Section = 'Always Encrypted'; Sheet = 'EN-Always Encrypted' }
+        [PSCustomObject]@{ Category = 'Encryption'; Section = 'Data Protection'; Sheet = 'EN-Data Protection' }
+        [PSCustomObject]@{ Category = 'Network'; Section = 'Force Encryption'; Sheet = 'NW-Force Encrypt' }
+        [PSCustomObject]@{ Category = 'Network'; Section = 'TCP Listeners'; Sheet = 'NW-TCP Listeners' }
         [PSCustomObject]@{ Category = 'Network'; Section = 'Endpoints'; Sheet = 'NW-Endpoints' }
         [PSCustomObject]@{ Category = 'Network'; Section = 'Linked Servers'; Sheet = 'NW-Linked Servers' }
         [PSCustomObject]@{ Category = 'Auditing'; Section = 'Audit Configuration'; Sheet = 'AU-Audit' }
+        [PSCustomObject]@{ Category = 'Auditing'; Section = 'Login Audit and Error Logs'; Sheet = 'AU-Login ErrorLog' }
+        [PSCustomObject]@{ Category = 'Backup'; Section = 'Backup Encryption'; Sheet = 'BK-Encryption' }
+        [PSCustomObject]@{ Category = 'Backup'; Section = 'Backup Operators'; Sheet = 'BK-Operators' }
+        [PSCustomObject]@{ Category = 'AI / 2025'; Section = 'AI REST Egress'; Sheet = 'AI-REST Egress' }
         [PSCustomObject]@{ Category = 'Agent'; Section = 'Agent Jobs'; Sheet = 'AG-Jobs' }
         [PSCustomObject]@{ Category = 'Agent'; Section = 'Credentials'; Sheet = 'AG-Credentials' }
     )
@@ -1447,6 +2322,8 @@ function Export-SecurityExcelReport {
             @('Database scope', $DatabaseScopeLabel),
             @('Security Score', "$score / 100"),
             @('Status', $healthLabel),
+            @('CIS Pass Rate', "$cisPassRate%"),
+            @('CIS Pass/Fail/Warn/NA', "P$cisPass / F$cisFail / W$cisWarn / NA$cisNa"),
             @('Critical Findings', @($CriticalIssues).Count),
             @('Warnings', @($WarningIssues).Count),
             @('Info Notes', @($InformationItems).Count),
@@ -1465,8 +2342,9 @@ function Export-SecurityExcelReport {
         foreach ($side in 'Top', 'Bottom', 'Left', 'Right') { $kpiRange.Style.Border.$side.Style = $thinBorder }
         $healthColor = switch ($healthClass) { 'good' { $goodColor } 'warn' { $warningColor } default { $criticalColor } }
         Set-ExcelRange -Worksheet $summarySheet -Range 'B7:B8' -Bold -FontColor $healthColor
-        if (@($CriticalIssues).Count -gt 0) { Set-ExcelRange -Worksheet $summarySheet -Range 'B9' -Bold -FontColor $criticalColor }
-        if (@($WarningIssues).Count -gt 0) { Set-ExcelRange -Worksheet $summarySheet -Range 'B10' -Bold -FontColor $warningColor }
+        if ($cisFail -gt 0) { Set-ExcelRange -Worksheet $summarySheet -Range 'B9:B10' -Bold -FontColor $warningColor }
+        if (@($CriticalIssues).Count -gt 0) { Set-ExcelRange -Worksheet $summarySheet -Range 'B11' -Bold -FontColor $criticalColor }
+        if (@($WarningIssues).Count -gt 0) { Set-ExcelRange -Worksheet $summarySheet -Range 'B12' -Bold -FontColor $warningColor }
         $summarySheet.Column(1).Width = 22
         $summarySheet.Column(2).Width = 55
 
@@ -1475,7 +2353,7 @@ function Export-SecurityExcelReport {
         Set-ExcelRange -Worksheet $summarySheet -Range "A${findingsTitleRow}:E${findingsTitleRow}" -Merge -Bold `
             -FontSize 13 -FontColor $darkBlue -BackgroundColor $skyBlue
         $findingRows = @(ConvertTo-ExportObject -Data $allFindings |
-                Select-Object Severity, Category, Item, Detail, Why, AffectedObjects, Recommendation, FurtherReading, EvidenceSection)
+                Select-Object Severity, CheckId, CisRefs, Category, Item, Detail, Why, AffectedObjects, Recommendation, FurtherReading, EvidenceSection)
         if ($findingRows.Count -gt 0) {
             $excel = $findingRows | Export-Excel -ExcelPackage $excel -WorksheetName 'Summary' `
                 -StartRow ($findingsTitleRow + 1) -TableName 'Findings' -TableStyle 'Medium2' -PassThru

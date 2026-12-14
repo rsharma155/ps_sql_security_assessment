@@ -27,8 +27,14 @@ GRANT CONNECT SQL TO [SqlSecAssess];
 GRANT VIEW SERVER STATE TO [SqlSecAssess];
 GRANT VIEW ANY DEFINITION TO [SqlSecAssess];
 GRANT VIEW ANY DATABASE TO [SqlSecAssess];
+-- SQL Server 2022+ split permissions (ignore errors on older versions):
+-- GRANT VIEW SERVER PERFORMANCE STATE TO [SqlSecAssess];
+-- GRANT VIEW SERVER SECURITY STATE TO [SqlSecAssess];
 -- Optional (only if Extended Events / trace deep inspection is required):
 -- GRANT ALTER TRACE TO [SqlSecAssess];
+-- NOTE: Force Encryption / HideInstance via xp_instance_regread often requires
+-- sysadmin (or equivalent). Least-privilege runs may report those checks as NA
+-- and still use CurrentSessionEncryptOption from dm_exec_connections.
 GO
 
 -- Allow reading SQL Agent job metadata
