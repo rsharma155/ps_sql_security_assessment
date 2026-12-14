@@ -39,7 +39,12 @@ $cred = Get-Credential -UserName SqlSecAssess
 # Scope specific databases + TLS connection flags
 .\Invoke-SqlSecurityAssessment.ps1 -ServerIP 'sql01' -Credential $cred `
     -Database 'AppDB,ClaimsDB' -Encrypt -TrustServerCertificate -OutputFormat Both
+
+# Certificate severity: -p = Production/UAT (Critical allowed), -d = Development (Warning max)
+.\Invoke-SqlSecurityAssessment.ps1 -ServerIP 'sql-prod' -WindowsAuthentication -p -OpenReport
+.\Invoke-SqlSecurityAssessment.ps1 -ServerIP 'sql-dev'  -WindowsAuthentication -d -OpenReport
 ```
+
 
 Default **`-OutputFormat Both`** writes HTML + Excel + log under `.\output`:
 
